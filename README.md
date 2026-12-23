@@ -51,7 +51,7 @@ Shaders are loaded from the build directory, so the binary is not relocatable.
 - The camera orbits a point on the ellipsoid, not on the terrain, so it cannot
   get close to high ground and can pass below it.
 - Only triangle-list primitives are drawn.
-- Textures always use `TEXCOORD_0`.
+- All textures of a material use the base color texture's UV set.
 - Normal maps are ignored on meshes without tangents.
 - Picking tests every triangle of the visible tiles and reads feature IDs from
   vertex attributes only (not feature ID textures).

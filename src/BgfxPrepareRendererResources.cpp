@@ -713,8 +713,16 @@ BgfxPrepareRendererResources::prepareInLoadThread(
                 }
             }
 
-            // TEXCOORD_0
-            if (auto uvIt = primitive.attributes.find("TEXCOORD_0");
+            // UV set of the base color texture. The other material textures share
+            // it, since the vertex format carries a single set.
+            int64_t texCoordSet = 0;
+            if (const CesiumGltf::Material* pUvMat =
+                    CesiumGltf::Model::getSafe(&gltf.materials, primitive.material);
+                pUvMat && pUvMat->pbrMetallicRoughness &&
+                pUvMat->pbrMetallicRoughness->baseColorTexture) {
+                texCoordSet = pUvMat->pbrMetallicRoughness->baseColorTexture->texCoord;
+            }
+            if (auto uvIt = primitive.attributes.find("TEXCOORD_" + std::to_string(texCoordSet));
                 uvIt != primitive.attributes.end()) {
                 extractUvAttribute(gltf, uvIt->second, vertexCount, [&](size_t i, float u, float v) {
                     primData.vertices[i].u = u;

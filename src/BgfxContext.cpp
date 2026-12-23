@@ -82,6 +82,9 @@ bool BgfxContext::init(
     _swapChain = bgfx::SwapChain{};
     _swapChain.width = _width;
     _swapChain.height = _height;
+    // A default-constructed SwapChain has no depth buffer, which silently turns
+    // every depth test off. Ask for one explicitly.
+    _swapChain.formatDepthStencil = bgfx::TextureFormat::D24S8;
 
 #if defined(_WIN32)
     _swapChain.nwh = glfwGetWin32Window(_window);
