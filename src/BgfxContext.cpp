@@ -122,6 +122,7 @@ bool BgfxContext::init(
         1.0f,
         0);
     bgfx::setViewRect(0, 0, 0, static_cast<uint16_t>(_width), static_cast<uint16_t>(_height));
+    bgfx::setViewMode(0, bgfx::ViewMode::Sequential);
 
     std::printf(
         "Initialized bgfx renderer: %s (%ux%u)\n",
@@ -167,6 +168,7 @@ void BgfxContext::handleResizeIfNeeded() {
         _swapChain.height = _height;
         bgfx::reset(_resetFlags, &_swapChain);
         bgfx::setViewRect(0, 0, 0, static_cast<uint16_t>(_width), static_cast<uint16_t>(_height));
+    bgfx::setViewMode(0, bgfx::ViewMode::Sequential);
     }
 }
 
