@@ -33,6 +33,17 @@ public:
     const glm::dvec3& getPositionEcef() const noexcept { return _positionEcef; }
     const glm::dvec3& getForwardEcef() const noexcept { return _forwardEcef; }
     const glm::dvec3& getUpEcef() const noexcept { return _upEcef; }
+    glm::dvec3 getRightEcef() const noexcept;
+    glm::dvec3 getLocalUpEcef() const noexcept;
+
+    // Screen pixel (x, y) -> double-precision ECEF ray
+    void screenToRay(
+        double mouseX,
+        double mouseY,
+        uint32_t viewportWidth,
+        uint32_t viewportHeight,
+        glm::dvec3& outOriginEcef,
+        glm::dvec3& outDirectionEcef) const noexcept;
 
     double getAltitudeMeters() const noexcept { return _altitudeMeters; }
     double getNearPlane() const noexcept { return _nearPlane; }

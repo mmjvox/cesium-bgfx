@@ -287,6 +287,38 @@ double GlobeCamera::getTargetLatitudeDeg() const noexcept {
     return _targetLatRad * kRadToDeg;
 }
 
+glm::dvec3 GlobeCamera::getRightEcef() const noexcept {
+    return glm::normalize(glm::cross(_forwardEcef, _upEcef));
+}
+
+glm::dvec3 GlobeCamera::getLocalUpEcef() const noexcept {
+    return CesiumGeospatial::Ellipsoid::WGS84.geodeticSurfaceNormal(_positionEcef);
+}
+
+void GlobeCamera::screenToRay(
+    double mouseX,
+    double mouseY,
+    uint32_t viewportWidth,
+    uint32_t viewportHeight,
+    glm::dvec3& outOriginEcef,
+    glm::dvec3& outDirectionEcef) const noexcept {
+    const double w = static_cast<double>(std::max(1u, viewportWidth));
+    const double h = static_cast<double>(std::max(1u, viewportHeight));
+    const double aspect = w / h;
+
+    // NDC in [-1, 1] with +Y pointing up
+    const double ndcX = (2.0 * mouseX / w) - 1.0;
+    const double ndcY = 1.0 - (2.0 * mouseY / h);
+
+    const double tanHalfFovY = std::tan(_verticalFovRad * 0.5);
+    const double tanHalfFovX = tanHalfFovY * aspect;
+
+    const glm::dvec3 right = getRightEcef();
+    outOriginEcef = _positionEcef;
+    outDirectionEcef = glm::normalize(
+        _forwardEcef + right * (ndcX * tanHalfFovX) + _upEcef * (ndcY * tanHalfFovY));
+}
+
 glm::mat4 GlobeCamera::getViewMatrixRte() const noexcept {
     // Eye is at (0,0,0) in Relative-to-Eye space; only orientation is stored here.
     const glm::dmat4 viewRte = glm::lookAtRH(

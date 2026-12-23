@@ -1,11 +1,15 @@
 #pragma once
 
 #include <Cesium3DTilesSelection/IPrepareRendererResources.h>
+#include <CesiumImage/Ktx2TranscodeTargets.h>
 
 #include <bgfx/bgfx.h>
 #include <glm/mat4x4.hpp>
+#include <glm/vec2.hpp>
+#include <glm/vec3.hpp>
 #include <glm/vec4.hpp>
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -14,25 +18,62 @@ namespace cesium_bgfx {
 struct TileVertex {
     float x, y, z;
     float nx, ny, nz;
+    float tx, ty, tz, tw;
     float u, v;
+    float ou0, ov0;
+    float ou1, ov1;
     uint32_t abgr;
 
     static bgfx::VertexLayout getLayout();
+};
+
+struct AttachedRasterOverlay {
+    bgfx::TextureHandle texture = BGFX_INVALID_HANDLE;
+    glm::vec2 translation{0.0f, 0.0f};
+    glm::vec2 scale{1.0f, 1.0f};
+    bool active = false;
+};
+
+struct PickingPrimitiveData {
+    // Rebased local positions (same origin as vertex buffer) and triangle indices
+    std::vector<glm::vec3> positions;
+    std::vector<uint32_t> indices;
+    // Optional per-vertex _FEATURE_ID_0 (empty if not present)
+    std::vector<int64_t> featureIds;
+    int32_t propertyTableIndex = -1;
 };
 
 // GPU-side resources owned by a single loaded tile (created on main thread, destroyed in free()).
 struct BgfxPrimitiveRenderResource {
     bgfx::VertexBufferHandle vbh = BGFX_INVALID_HANDLE;
     bgfx::IndexBufferHandle ibh = BGFX_INVALID_HANDLE;
-    int32_t textureIndex = -1; // Index into BgfxTileRenderResources::textures, or -1 for fallback
+
+    int32_t baseColorTexIndex = -1;
+    int32_t metallicRoughnessTexIndex = -1;
+    int32_t normalTexIndex = -1;
+    int32_t emissiveTexIndex = -1;
+
     glm::dmat4 modelToEcef{1.0};
     glm::vec4 baseColorFactor{1.0f, 1.0f, 1.0f, 1.0f};
+    float metallicFactor = 1.0f;
+    float roughnessFactor = 1.0f;
+    float normalScale = 1.0f;
+    glm::vec3 emissiveFactor{0.0f, 0.0f, 0.0f};
     bool doubleSided = false;
+
+    PickingPrimitiveData picking;
 };
 
 struct BgfxTileRenderResources {
+    static constexpr size_t kMaxRasterOverlays = 2;
+
     std::vector<bgfx::TextureHandle> textures;
     std::vector<BgfxPrimitiveRenderResource> primitives;
+    std::array<AttachedRasterOverlay, kMaxRasterOverlays> rasterOverlays;
+};
+
+struct BgfxRasterOverlayResource {
+    bgfx::TextureHandle texture = BGFX_INVALID_HANDLE;
 };
 
 class BgfxPrepareRendererResources final
@@ -48,8 +89,17 @@ public:
     void initGpuResources();
     void shutdownGpuResources();
 
+    // Query bgfx hardware capabilities to tell cesium-native which KTX2 formats to transcode to.
+    static CesiumImage::Ktx2TranscodeTargets queryKtx2TranscodeTargets();
+
     bgfx::TextureHandle getFallbackWhiteTexture() const noexcept {
         return _fallbackWhiteTexture;
+    }
+    bgfx::TextureHandle getFallbackBlackTexture() const noexcept {
+        return _fallbackBlackTexture;
+    }
+    bgfx::TextureHandle getFallbackNormalTexture() const noexcept {
+        return _fallbackNormalTexture;
     }
 
     // --- Cesium3DTilesSelection::IPrepareRendererResources ---
@@ -99,7 +149,9 @@ public:
 
 private:
     bgfx::VertexLayout _vertexLayout;
-    bgfx::TextureHandle _fallbackWhiteTexture = BGFX_INVALID_HANDLE;
+    bgfx::TextureHandle _fallbackWhiteTexture  = BGFX_INVALID_HANDLE;
+    bgfx::TextureHandle _fallbackBlackTexture  = BGFX_INVALID_HANDLE;
+    bgfx::TextureHandle _fallbackNormalTexture = BGFX_INVALID_HANDLE;
 };
 
 } // namespace cesium_bgfx

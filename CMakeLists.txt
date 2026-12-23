@@ -70,15 +70,15 @@ set(SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 set(BGFX_SHADER_INCLUDE_DIR "${CMAKE_BINARY_DIR}/_deps/bgfx-src/src")
 
 # Helper function to compile a vertex + fragment shader pair for a given bgfx backend profile
-function(compile_bgfx_shader_profile PROFILE_NAME PLATFORM PROFILE_VS PROFILE_FS)
+function(compile_bgfx_shader_pair PROFILE_NAME PLATFORM PROFILE_VS PROFILE_FS SHADER_BASE)
     set(OUT_DIR "${SHADER_OUT_DIR}/${PROFILE_NAME}")
     file(MAKE_DIRECTORY "${OUT_DIR}")
 
-    set(VS_IN  "${SHADER_SRC_DIR}/vs_tile.sc")
-    set(FS_IN  "${SHADER_SRC_DIR}/fs_tile.sc")
+    set(VS_IN  "${SHADER_SRC_DIR}/vs_${SHADER_BASE}.sc")
+    set(FS_IN  "${SHADER_SRC_DIR}/fs_${SHADER_BASE}.sc")
     set(VARYING_DEF "${SHADER_SRC_DIR}/varying.def.sc")
-    set(VS_OUT "${OUT_DIR}/vs_tile.bin")
-    set(FS_OUT "${OUT_DIR}/fs_tile.bin")
+    set(VS_OUT "${OUT_DIR}/vs_${SHADER_BASE}.bin")
+    set(FS_OUT "${OUT_DIR}/fs_${SHADER_BASE}.bin")
 
     add_custom_command(
         OUTPUT "${VS_OUT}"
@@ -91,7 +91,7 @@ function(compile_bgfx_shader_profile PROFILE_NAME PLATFORM PROFILE_VS PROFILE_FS
             --varyingdef "${VARYING_DEF}"
             -i "${BGFX_SHADER_INCLUDE_DIR}"
         DEPENDS shaderc "${VS_IN}" "${VARYING_DEF}"
-        COMMENT "Compiling vs_tile.sc (${PROFILE_NAME})"
+        COMMENT "Compiling vs_${SHADER_BASE}.sc (${PROFILE_NAME})"
         VERBATIM
     )
 
@@ -106,11 +106,17 @@ function(compile_bgfx_shader_profile PROFILE_NAME PLATFORM PROFILE_VS PROFILE_FS
             --varyingdef "${VARYING_DEF}"
             -i "${BGFX_SHADER_INCLUDE_DIR}"
         DEPENDS shaderc "${FS_IN}" "${VARYING_DEF}"
-        COMMENT "Compiling fs_tile.sc (${PROFILE_NAME})"
+        COMMENT "Compiling fs_${SHADER_BASE}.sc (${PROFILE_NAME})"
         VERBATIM
     )
 
     set(ALL_SHADER_OUTPUTS ${ALL_SHADER_OUTPUTS} "${VS_OUT}" "${FS_OUT}" PARENT_SCOPE)
+endfunction()
+
+function(compile_bgfx_shader_profile PROFILE_NAME PLATFORM PROFILE_VS PROFILE_FS)
+    compile_bgfx_shader_pair(${PROFILE_NAME} ${PLATFORM} ${PROFILE_VS} ${PROFILE_FS} "tile")
+    compile_bgfx_shader_pair(${PROFILE_NAME} ${PLATFORM} ${PROFILE_VS} ${PROFILE_FS} "sky")
+    set(ALL_SHADER_OUTPUTS ${ALL_SHADER_OUTPUTS} PARENT_SCOPE)
 endfunction()
 
 set(ALL_SHADER_OUTPUTS "")
@@ -142,6 +148,10 @@ add_executable(cesium-bgfx
     src/BgfxPrepareRendererResources.cpp
     src/GlobeCamera.h
     src/GlobeCamera.cpp
+    src/SkyRenderer.h
+    src/SkyRenderer.cpp
+    src/TilePicker.h
+    src/TilePicker.cpp
 )
 
 add_dependencies(cesium-bgfx compile_shaders)
@@ -159,6 +169,7 @@ target_link_libraries(cesium-bgfx PRIVATE
     CesiumGltf
     CesiumGltfContent
     CesiumImage
+    CesiumRasterOverlays
     CesiumUtility
     bgfx
     bx

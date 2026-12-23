@@ -1,10 +1,13 @@
 #include "BgfxPrepareRendererResources.h"
 
+#include <Cesium3DTilesSelection/Tile.h>
 #include <CesiumAsync/AsyncSystem.h>
 #include <CesiumGltf/AccessorView.h>
+#include <CesiumGltf/ExtensionExtMeshFeatures.h>
 #include <CesiumGltf/Model.h>
 #include <CesiumGltfContent/GltfUtilities.h>
 #include <CesiumImage/ImageAsset.h>
+#include <CesiumRasterOverlays/RasterOverlayTile.h>
 
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/vec2.hpp>
@@ -20,12 +23,12 @@ namespace cesium_bgfx {
 
 namespace {
 
-// CPU-side intermediate structures created on the worker thread and consumed on the main thread.
 struct PreparedTextureData {
     uint16_t width = 0;
     uint16_t height = 0;
+    bgfx::TextureFormat::Enum format = bgfx::TextureFormat::RGBA8;
     uint64_t samplerFlags = 0;
-    std::vector<uint8_t> rgbaPixels;
+    std::vector<uint8_t> data;
 };
 
 struct PreparedPrimitiveData {
@@ -33,9 +36,20 @@ struct PreparedPrimitiveData {
     std::vector<uint16_t> indices16;
     std::vector<uint32_t> indices32;
     glm::dmat4 modelToEcef{1.0};
+
     glm::vec4 baseColorFactor{1.0f, 1.0f, 1.0f, 1.0f};
-    int32_t textureIndex = -1;
+    float metallicFactor = 1.0f;
+    float roughnessFactor = 1.0f;
+    float normalScale = 1.0f;
+    glm::vec3 emissiveFactor{0.0f, 0.0f, 0.0f};
+
+    int32_t baseColorTexIndex = -1;
+    int32_t metallicRoughnessTexIndex = -1;
+    int32_t normalTexIndex = -1;
+    int32_t emissiveTexIndex = -1;
     bool doubleSided = false;
+
+    PickingPrimitiveData picking;
 };
 
 struct PreparedTileLoadData {
@@ -57,8 +71,6 @@ uint64_t gltfSamplerToBgfxFlags(const CesiumGltf::Sampler* sampler) {
     }
 
     uint64_t flags = 0;
-
-    // Wrap S (U)
     switch (sampler->wrapS) {
         case CesiumGltf::Sampler::WrapS::CLAMP_TO_EDGE:
             flags |= BGFX_SAMPLER_U_CLAMP;
@@ -67,10 +79,8 @@ uint64_t gltfSamplerToBgfxFlags(const CesiumGltf::Sampler* sampler) {
             flags |= BGFX_SAMPLER_U_MIRROR;
             break;
         default:
-            break; // Repeat is default in bgfx
+            break;
     }
-
-    // Wrap T (V)
     switch (sampler->wrapT) {
         case CesiumGltf::Sampler::WrapT::CLAMP_TO_EDGE:
             flags |= BGFX_SAMPLER_V_CLAMP;
@@ -96,16 +106,67 @@ uint64_t gltfSamplerToBgfxFlags(const CesiumGltf::Sampler* sampler) {
     return flags;
 }
 
-bool convertImageToRgba8(
+bgfx::TextureFormat::Enum mapCompressedFormat(CesiumImage::GpuCompressedPixelFormat fmt) {
+    switch (fmt) {
+        case CesiumImage::GpuCompressedPixelFormat::BC1_RGB:
+            return bgfx::TextureFormat::BC1;
+        case CesiumImage::GpuCompressedPixelFormat::BC3_RGBA:
+            return bgfx::TextureFormat::BC3;
+        case CesiumImage::GpuCompressedPixelFormat::BC4_R:
+            return bgfx::TextureFormat::BC4;
+        case CesiumImage::GpuCompressedPixelFormat::BC5_RG:
+            return bgfx::TextureFormat::BC5;
+        case CesiumImage::GpuCompressedPixelFormat::BC7_RGBA:
+            return bgfx::TextureFormat::BC7;
+        case CesiumImage::GpuCompressedPixelFormat::ETC1_RGB:
+            return bgfx::TextureFormat::ETC1;
+        case CesiumImage::GpuCompressedPixelFormat::ETC2_RGBA:
+            return bgfx::TextureFormat::ETC2A;
+        case CesiumImage::GpuCompressedPixelFormat::ASTC_4x4_RGBA:
+            return bgfx::TextureFormat::ASTC4x4;
+        default:
+            return bgfx::TextureFormat::Count;
+    }
+}
+
+bool prepareImageAsset(
     const CesiumImage::ImageAsset& image,
-    std::vector<uint8_t>& outRgba) {
-    if (image.width <= 0 || image.height <= 0 || image.pixelData.empty()) {
+    PreparedTextureData& outTex) {
+    if (image.width <= 0 || image.height <= 0 ||
+        image.width > 65535 || image.height > 65535 ||
+        image.pixelData.empty()) {
         return false;
     }
 
-    // Phase 1 supports uncompressed 8-bit images (JPEG/PNG/WebP decoded by cesium-native).
-    if (image.compressedPixelFormat != CesiumImage::GpuCompressedPixelFormat::NONE ||
-        image.bytesPerChannel != 1) {
+    outTex.width = static_cast<uint16_t>(image.width);
+    outTex.height = static_cast<uint16_t>(image.height);
+
+    // Handle GPU-compressed formats (e.g. KTX2 / Basis Universal transcoded by cesium-native).
+    if (image.compressedPixelFormat != CesiumImage::GpuCompressedPixelFormat::NONE) {
+        const bgfx::TextureFormat::Enum bgfxFmt = mapCompressedFormat(image.compressedPixelFormat);
+        if (bgfxFmt == bgfx::TextureFormat::Count) {
+            return false;
+        }
+        outTex.format = bgfxFmt;
+
+        // Upload mip 0 (full resolution). If mipPositions is populated, take the first mip slice.
+        size_t byteOffset = 0;
+        size_t byteSize = image.pixelData.size();
+        if (!image.mipPositions.empty()) {
+            byteOffset = image.mipPositions[0].byteOffset;
+            byteSize = image.mipPositions[0].byteSize;
+        }
+        if (byteOffset + byteSize > image.pixelData.size() || byteSize == 0) {
+            return false;
+        }
+
+        outTex.data.resize(byteSize);
+        std::memcpy(outTex.data.data(), image.pixelData.data() + byteOffset, byteSize);
+        return true;
+    }
+
+    // Uncompressed 8-bit image -> convert to RGBA8.
+    if (image.bytesPerChannel != 1) {
         return false;
     }
 
@@ -116,9 +177,10 @@ bool convertImageToRgba8(
         return false;
     }
 
-    outRgba.resize(pixelCount * 4);
+    outTex.format = bgfx::TextureFormat::RGBA8;
+    outTex.data.resize(pixelCount * 4);
     const auto* src = reinterpret_cast<const uint8_t*>(image.pixelData.data());
-    uint8_t* dst = outRgba.data();
+    uint8_t* dst = outTex.data.data();
 
     if (image.channels == 4) {
         std::memcpy(dst, src, pixelCount * 4);
@@ -151,10 +213,12 @@ bool convertImageToRgba8(
     return true;
 }
 
-void extractTexCoords(
+template <typename SetUvFn>
+void extractUvAttribute(
     const CesiumGltf::Model& model,
     int32_t accessorIdx,
-    std::vector<TileVertex>& vertices) {
+    size_t vertexCount,
+    SetUvFn&& setUv) {
     const CesiumGltf::Accessor* accessor =
         CesiumGltf::Model::getSafe(&model.accessors, accessorIdx);
     if (!accessor || accessor->type != CesiumGltf::Accessor::Type::VEC2) {
@@ -164,32 +228,30 @@ void extractTexCoords(
     if (accessor->componentType == CesiumGltf::Accessor::ComponentType::FLOAT) {
         CesiumGltf::AccessorView<glm::vec2> view(model, *accessor);
         if (view.status() == CesiumGltf::AccessorViewStatus::Valid) {
-            const size_t n = std::min(vertices.size(), static_cast<size_t>(view.size()));
+            const size_t n = std::min(vertexCount, static_cast<size_t>(view.size()));
             for (size_t i = 0; i < n; ++i) {
-                vertices[i].u = view[static_cast<int64_t>(i)].x;
-                vertices[i].v = view[static_cast<int64_t>(i)].y;
+                const glm::vec2 uv = view[static_cast<int64_t>(i)];
+                setUv(i, uv.x, uv.y);
             }
         }
     } else if (accessor->componentType == CesiumGltf::Accessor::ComponentType::UNSIGNED_SHORT) {
         CesiumGltf::AccessorView<glm::u16vec2> view(model, *accessor);
         if (view.status() == CesiumGltf::AccessorViewStatus::Valid) {
             const float scale = accessor->normalized ? (1.0f / 65535.0f) : 1.0f;
-            const size_t n = std::min(vertices.size(), static_cast<size_t>(view.size()));
+            const size_t n = std::min(vertexCount, static_cast<size_t>(view.size()));
             for (size_t i = 0; i < n; ++i) {
                 const glm::u16vec2 uv = view[static_cast<int64_t>(i)];
-                vertices[i].u = static_cast<float>(uv.x) * scale;
-                vertices[i].v = static_cast<float>(uv.y) * scale;
+                setUv(i, static_cast<float>(uv.x) * scale, static_cast<float>(uv.y) * scale);
             }
         }
     } else if (accessor->componentType == CesiumGltf::Accessor::ComponentType::UNSIGNED_BYTE) {
         CesiumGltf::AccessorView<glm::u8vec2> view(model, *accessor);
         if (view.status() == CesiumGltf::AccessorViewStatus::Valid) {
             const float scale = accessor->normalized ? (1.0f / 255.0f) : 1.0f;
-            const size_t n = std::min(vertices.size(), static_cast<size_t>(view.size()));
+            const size_t n = std::min(vertexCount, static_cast<size_t>(view.size()));
             for (size_t i = 0; i < n; ++i) {
                 const glm::u8vec2 uv = view[static_cast<int64_t>(i)];
-                vertices[i].u = static_cast<float>(uv.x) * scale;
-                vertices[i].v = static_cast<float>(uv.y) * scale;
+                setUv(i, static_cast<float>(uv.x) * scale, static_cast<float>(uv.y) * scale);
             }
         }
     }
@@ -283,6 +345,67 @@ void extractVertexColors(
     }
 }
 
+void extractFeatureIds(
+    const CesiumGltf::Model& model,
+    const CesiumGltf::MeshPrimitive& primitive,
+    size_t vertexCount,
+    PickingPrimitiveData& outPicking) {
+    const auto* pMeshFeatures =
+        primitive.getExtension<CesiumGltf::ExtensionExtMeshFeatures>();
+    if (!pMeshFeatures || pMeshFeatures->featureIds.empty()) {
+        return;
+    }
+
+    const CesiumGltf::FeatureId& fid = pMeshFeatures->featureIds[0];
+    outPicking.propertyTableIndex = fid.propertyTable;
+
+    if (!fid.attribute) {
+        return;
+    }
+
+    const std::string attrName = "_FEATURE_ID_" + std::to_string(*fid.attribute);
+    auto it = primitive.attributes.find(attrName);
+    if (it == primitive.attributes.end()) {
+        return;
+    }
+
+    const CesiumGltf::Accessor* accessor =
+        CesiumGltf::Model::getSafe(&model.accessors, it->second);
+    if (!accessor || accessor->type != CesiumGltf::Accessor::Type::SCALAR) {
+        return;
+    }
+
+    outPicking.featureIds.resize(vertexCount, -1);
+    auto copyIds = [&](auto&& view) {
+        if (view.status() != CesiumGltf::AccessorViewStatus::Valid) {
+            outPicking.featureIds.clear();
+            return;
+        }
+        const size_t n = std::min(vertexCount, static_cast<size_t>(view.size()));
+        for (size_t i = 0; i < n; ++i) {
+            outPicking.featureIds[i] = static_cast<int64_t>(view[static_cast<int64_t>(i)]);
+        }
+    };
+
+    switch (accessor->componentType) {
+        case CesiumGltf::Accessor::ComponentType::UNSIGNED_BYTE:
+            copyIds(CesiumGltf::AccessorView<uint8_t>(model, *accessor));
+            break;
+        case CesiumGltf::Accessor::ComponentType::UNSIGNED_SHORT:
+            copyIds(CesiumGltf::AccessorView<uint16_t>(model, *accessor));
+            break;
+        case CesiumGltf::Accessor::ComponentType::UNSIGNED_INT:
+            copyIds(CesiumGltf::AccessorView<uint32_t>(model, *accessor));
+            break;
+        case CesiumGltf::Accessor::ComponentType::FLOAT:
+            copyIds(CesiumGltf::AccessorView<float>(model, *accessor));
+            break;
+        default:
+            outPicking.featureIds.clear();
+            break;
+    }
+}
+
 void computeSmoothNormals(PreparedPrimitiveData& prim) {
     const size_t vCount = prim.vertices.size();
     std::vector<glm::vec3> accum(vCount, glm::vec3(0.0f));
@@ -326,15 +449,35 @@ void computeSmoothNormals(PreparedPrimitiveData& prim) {
     }
 }
 
+bgfx::TextureHandle createTexture2DHelper(const PreparedTextureData& texData) {
+    if (texData.width == 0 || texData.height == 0 || texData.data.empty()) {
+        return BGFX_INVALID_HANDLE;
+    }
+    const bgfx::Memory* mem = bgfx::copy(
+        texData.data.data(),
+        static_cast<uint32_t>(texData.data.size()));
+    return bgfx::createTexture2D(
+        texData.width,
+        texData.height,
+        false,
+        1,
+        texData.format,
+        texData.samplerFlags,
+        mem);
+}
+
 } // namespace
 
 bgfx::VertexLayout TileVertex::getLayout() {
     bgfx::VertexLayout layout;
     layout.begin()
-        .add(bgfx::Attrib::Position, 3, bgfx::AttribType::Float)
-        .add(bgfx::Attrib::Normal, 3, bgfx::AttribType::Float)
+        .add(bgfx::Attrib::Position,  3, bgfx::AttribType::Float)
+        .add(bgfx::Attrib::Normal,    3, bgfx::AttribType::Float)
+        .add(bgfx::Attrib::Tangent,   4, bgfx::AttribType::Float)
         .add(bgfx::Attrib::TexCoord0, 2, bgfx::AttribType::Float)
-        .add(bgfx::Attrib::Color0, 4, bgfx::AttribType::Uint8, true)
+        .add(bgfx::Attrib::TexCoord1, 2, bgfx::AttribType::Float)
+        .add(bgfx::Attrib::TexCoord2, 2, bgfx::AttribType::Float)
+        .add(bgfx::Attrib::Color0,    4, bgfx::AttribType::Uint8, true)
         .end();
     return layout;
 }
@@ -349,24 +492,53 @@ BgfxPrepareRendererResources::~BgfxPrepareRendererResources() {
 void BgfxPrepareRendererResources::initGpuResources() {
     if (!bgfx::isValid(_fallbackWhiteTexture)) {
         static constexpr uint32_t kWhitePixel = 0xFFFFFFFFu;
-        const bgfx::Memory* mem = bgfx::copy(&kWhitePixel, sizeof(kWhitePixel));
         _fallbackWhiteTexture = bgfx::createTexture2D(
-            1,
-            1,
-            false,
-            1,
-            bgfx::TextureFormat::RGBA8,
-            BGFX_TEXTURE_NONE,
-            mem);
+            1, 1, false, 1, bgfx::TextureFormat::RGBA8, BGFX_TEXTURE_NONE,
+            bgfx::copy(&kWhitePixel, sizeof(kWhitePixel)));
         bgfx::setName(_fallbackWhiteTexture, "fallback_white_1x1");
+    }
+    if (!bgfx::isValid(_fallbackBlackTexture)) {
+        static constexpr uint32_t kBlackPixel = 0xFF000000u; // ABGR: A=255, B=0, G=0, R=0
+        _fallbackBlackTexture = bgfx::createTexture2D(
+            1, 1, false, 1, bgfx::TextureFormat::RGBA8, BGFX_TEXTURE_NONE,
+            bgfx::copy(&kBlackPixel, sizeof(kBlackPixel)));
+        bgfx::setName(_fallbackBlackTexture, "fallback_black_1x1");
+    }
+    if (!bgfx::isValid(_fallbackNormalTexture)) {
+        static constexpr uint32_t kFlatNormal = 0xFFFF8080u; // ABGR: A=255, B=255(1.0), G=128(0.5), R=128(0.5)
+        _fallbackNormalTexture = bgfx::createTexture2D(
+            1, 1, false, 1, bgfx::TextureFormat::RGBA8, BGFX_TEXTURE_NONE,
+            bgfx::copy(&kFlatNormal, sizeof(kFlatNormal)));
+        bgfx::setName(_fallbackNormalTexture, "fallback_normal_1x1");
     }
 }
 
 void BgfxPrepareRendererResources::shutdownGpuResources() {
-    if (bgfx::isValid(_fallbackWhiteTexture)) {
-        bgfx::destroy(_fallbackWhiteTexture);
-        _fallbackWhiteTexture = BGFX_INVALID_HANDLE;
+    auto destroyIfValid = [](bgfx::TextureHandle& h) {
+        if (bgfx::isValid(h)) {
+            bgfx::destroy(h);
+            h = BGFX_INVALID_HANDLE;
+        }
+    };
+    destroyIfValid(_fallbackWhiteTexture);
+    destroyIfValid(_fallbackBlackTexture);
+    destroyIfValid(_fallbackNormalTexture);
+}
+
+CesiumImage::Ktx2TranscodeTargets BgfxPrepareRendererResources::queryKtx2TranscodeTargets() {
+    const bgfx::Caps* caps = bgfx::getCaps();
+    CesiumImage::SupportedGpuCompressedPixelFormats supported{};
+    if (caps) {
+        supported.BC1_RGB       = (caps->formats[bgfx::TextureFormat::BC1]     & BGFX_CAPS_FORMAT_TEXTURE_2D) != 0;
+        supported.BC3_RGBA      = (caps->formats[bgfx::TextureFormat::BC3]     & BGFX_CAPS_FORMAT_TEXTURE_2D) != 0;
+        supported.BC4_R         = (caps->formats[bgfx::TextureFormat::BC4]     & BGFX_CAPS_FORMAT_TEXTURE_2D) != 0;
+        supported.BC5_RG        = (caps->formats[bgfx::TextureFormat::BC5]     & BGFX_CAPS_FORMAT_TEXTURE_2D) != 0;
+        supported.BC7_RGBA      = (caps->formats[bgfx::TextureFormat::BC7]     & BGFX_CAPS_FORMAT_TEXTURE_2D) != 0;
+        supported.ETC1_RGB      = (caps->formats[bgfx::TextureFormat::ETC1]    & BGFX_CAPS_FORMAT_TEXTURE_2D) != 0;
+        supported.ETC2_RGBA     = (caps->formats[bgfx::TextureFormat::ETC2A]   & BGFX_CAPS_FORMAT_TEXTURE_2D) != 0;
+        supported.ASTC_4x4_RGBA = (caps->formats[bgfx::TextureFormat::ASTC4x4] & BGFX_CAPS_FORMAT_TEXTURE_2D) != 0;
     }
+    return CesiumImage::Ktx2TranscodeTargets(supported, false);
 }
 
 CesiumAsync::Future<Cesium3DTilesSelection::TileLoadResultAndRenderResources>
@@ -386,7 +558,6 @@ BgfxPrepareRendererResources::prepareInLoadThread(
 
     const CesiumGltf::Model& model = *pModel;
 
-    // Incorporate CESIUM_RTC and gltfUpAxis (glTF Y-up -> 3D Tiles ECEF Z-up) in double precision.
     glm::dmat4 rootTransform = transform;
     rootTransform = CesiumGltfContent::GltfUtilities::applyRtcCenter(model, rootTransform);
     rootTransform = CesiumGltfContent::GltfUtilities::applyGltfUpAxisTransform(model, rootTransform);
@@ -417,21 +588,12 @@ BgfxPrepareRendererResources::prepareInLoadThread(
             return -1;
         }
 
-        const CesiumImage::ImageAsset& asset = *pImage->pAsset;
-        if (asset.width <= 0 || asset.height <= 0 ||
-            asset.width > 65535 || asset.height > 65535) {
-            gltfTextureToPreparedIdx[gltfTextureIdx] = -1;
-            return -1;
-        }
-
         PreparedTextureData texData;
-        if (!convertImageToRgba8(asset, texData.rgbaPixels)) {
+        if (!prepareImageAsset(*pImage->pAsset, texData)) {
             gltfTextureToPreparedIdx[gltfTextureIdx] = -1;
             return -1;
         }
 
-        texData.width = static_cast<uint16_t>(asset.width);
-        texData.height = static_cast<uint16_t>(asset.height);
         const CesiumGltf::Sampler* pSampler =
             CesiumGltf::Model::getSafe(&model.samplers, pTexture->sampler);
         texData.samplerFlags = gltfSamplerToBgfxFlags(pSampler);
@@ -449,7 +611,6 @@ BgfxPrepareRendererResources::prepareInLoadThread(
             const CesiumGltf::Mesh& /*mesh*/,
             const CesiumGltf::MeshPrimitive& primitive,
             const glm::dmat4& nodeTransform) {
-            // Phase 1 renders triangle meshes.
             if (primitive.mode != CesiumGltf::MeshPrimitive::Mode::TRIANGLES) {
                 return;
             }
@@ -467,9 +628,9 @@ BgfxPrepareRendererResources::prepareInLoadThread(
             const size_t vertexCount = static_cast<size_t>(posView.size());
             PreparedPrimitiveData primData;
             primData.vertices.resize(vertexCount);
+            primData.picking.positions.resize(vertexCount);
 
-            // Rebase vertex positions around their double-precision local centroid so that
-            // 32-bit float vertex buffers stay near (0,0,0) even for tiles without CESIUM_RTC.
+            // Rebase vertex positions around their double-precision local centroid.
             glm::dvec3 centroid(0.0);
             for (size_t i = 0; i < vertexCount; ++i) {
                 const glm::vec3 p = posView[static_cast<int64_t>(i)];
@@ -486,19 +647,27 @@ BgfxPrepareRendererResources::prepareInLoadThread(
                 v.nx = 0.0f;
                 v.ny = 0.0f;
                 v.nz = 1.0f;
+                v.tx = 1.0f;
+                v.ty = 0.0f;
+                v.tz = 0.0f;
+                v.tw = 1.0f;
                 v.u = 0.0f;
                 v.v = 0.0f;
+                v.ou0 = 0.0f;
+                v.ov0 = 0.0f;
+                v.ou1 = 0.0f;
+                v.ov1 = 0.0f;
                 v.abgr = 0xFFFFFFFFu;
+                primData.picking.positions[i] = glm::vec3(v.x, v.y, v.z);
             }
 
-            // Fold centroid translation into the double-precision modelToEcef transform.
             primData.modelToEcef =
                 rootTransform * nodeTransform * glm::translate(glm::dmat4(1.0), centroid);
 
-            // Extract NORMAL if present.
+            // NORMAL
             bool hasNormals = false;
-            auto normIt = primitive.attributes.find("NORMAL");
-            if (normIt != primitive.attributes.end()) {
+            if (auto normIt = primitive.attributes.find("NORMAL");
+                normIt != primitive.attributes.end()) {
                 CesiumGltf::AccessorView<glm::vec3> normView(gltf, normIt->second);
                 if (normView.status() == CesiumGltf::AccessorViewStatus::Valid &&
                     static_cast<size_t>(normView.size()) == vertexCount) {
@@ -512,19 +681,57 @@ BgfxPrepareRendererResources::prepareInLoadThread(
                 }
             }
 
-            // Extract TEXCOORD_0 if present.
-            auto uvIt = primitive.attributes.find("TEXCOORD_0");
-            if (uvIt != primitive.attributes.end()) {
-                extractTexCoords(gltf, uvIt->second, primData.vertices);
+            // TANGENT
+            if (auto tanIt = primitive.attributes.find("TANGENT");
+                tanIt != primitive.attributes.end()) {
+                CesiumGltf::AccessorView<glm::vec4> tanView(gltf, tanIt->second);
+                if (tanView.status() == CesiumGltf::AccessorViewStatus::Valid &&
+                    static_cast<size_t>(tanView.size()) == vertexCount) {
+                    for (size_t i = 0; i < vertexCount; ++i) {
+                        const glm::vec4 t = tanView[static_cast<int64_t>(i)];
+                        primData.vertices[i].tx = t.x;
+                        primData.vertices[i].ty = t.y;
+                        primData.vertices[i].tz = t.z;
+                        primData.vertices[i].tw = t.w;
+                    }
+                }
             }
 
-            // Extract COLOR_0 if present.
-            auto colIt = primitive.attributes.find("COLOR_0");
-            if (colIt != primitive.attributes.end()) {
+            // TEXCOORD_0
+            if (auto uvIt = primitive.attributes.find("TEXCOORD_0");
+                uvIt != primitive.attributes.end()) {
+                extractUvAttribute(gltf, uvIt->second, vertexCount, [&](size_t i, float u, float v) {
+                    primData.vertices[i].u = u;
+                    primData.vertices[i].v = v;
+                });
+            }
+
+            // Raster overlay UVs generated by cesium-native (_CESIUMOVERLAY_0, _CESIUMOVERLAY_1)
+            if (auto ov0It = primitive.attributes.find("_CESIUMOVERLAY_0");
+                ov0It != primitive.attributes.end()) {
+                extractUvAttribute(gltf, ov0It->second, vertexCount, [&](size_t i, float u, float v) {
+                    primData.vertices[i].ou0 = u;
+                    primData.vertices[i].ov0 = v;
+                });
+            }
+            if (auto ov1It = primitive.attributes.find("_CESIUMOVERLAY_1");
+                ov1It != primitive.attributes.end()) {
+                extractUvAttribute(gltf, ov1It->second, vertexCount, [&](size_t i, float u, float v) {
+                    primData.vertices[i].ou1 = u;
+                    primData.vertices[i].ov1 = v;
+                });
+            }
+
+            // COLOR_0
+            if (auto colIt = primitive.attributes.find("COLOR_0");
+                colIt != primitive.attributes.end()) {
                 extractVertexColors(gltf, colIt->second, primData.vertices);
             }
 
-            // Extract indices (16-bit if vertexCount fits in uint16_t, else 32-bit).
+            // EXT_mesh_features (_FEATURE_ID_0)
+            extractFeatureIds(gltf, primitive, vertexCount, primData.picking);
+
+            // Indices
             if (primitive.indices >= 0) {
                 const CesiumGltf::Accessor* idxAccessor =
                     CesiumGltf::Model::getSafe(&gltf.accessors, primitive.indices);
@@ -535,17 +742,22 @@ BgfxPrepareRendererResources::prepareInLoadThread(
                             return;
                         }
                         const size_t n = static_cast<size_t>(idxView.size());
+                        primData.picking.indices.resize(n);
                         if (use32Bit) {
                             primData.indices32.resize(n);
                             for (size_t i = 0; i < n; ++i) {
-                                primData.indices32[i] = static_cast<uint32_t>(
+                                const uint32_t idx = static_cast<uint32_t>(
                                     idxView[static_cast<int64_t>(i)]);
+                                primData.indices32[i] = idx;
+                                primData.picking.indices[i] = idx;
                             }
                         } else {
                             primData.indices16.resize(n);
                             for (size_t i = 0; i < n; ++i) {
-                                primData.indices16[i] = static_cast<uint16_t>(
+                                const uint16_t idx = static_cast<uint16_t>(
                                     idxView[static_cast<int64_t>(i)]);
+                                primData.indices16[i] = idx;
+                                primData.picking.indices[i] = idx;
                             }
                         }
                     };
@@ -570,7 +782,7 @@ BgfxPrepareRendererResources::prepareInLoadThread(
                 computeSmoothNormals(primData);
             }
 
-            // Material: baseColorFactor, baseColorTexture, doubleSided.
+            // PBR Material
             if (primitive.material >= 0) {
                 const CesiumGltf::Material* pMat =
                     CesiumGltf::Model::getSafe(&gltf.materials, primitive.material);
@@ -585,10 +797,31 @@ BgfxPrepareRendererResources::prepareInLoadThread(
                                 static_cast<float>(pbr.baseColorFactor[2]),
                                 static_cast<float>(pbr.baseColorFactor[3]));
                         }
+                        primData.metallicFactor = static_cast<float>(pbr.metallicFactor);
+                        primData.roughnessFactor = static_cast<float>(pbr.roughnessFactor);
                         if (pbr.baseColorTexture) {
-                            primData.textureIndex =
+                            primData.baseColorTexIndex =
                                 getOrPrepareTexture(pbr.baseColorTexture->index);
                         }
+                        if (pbr.metallicRoughnessTexture) {
+                            primData.metallicRoughnessTexIndex =
+                                getOrPrepareTexture(pbr.metallicRoughnessTexture->index);
+                        }
+                    }
+                    if (pMat->normalTexture) {
+                        primData.normalTexIndex =
+                            getOrPrepareTexture(pMat->normalTexture->index);
+                        primData.normalScale = static_cast<float>(pMat->normalTexture->scale);
+                    }
+                    if (pMat->emissiveTexture) {
+                        primData.emissiveTexIndex =
+                            getOrPrepareTexture(pMat->emissiveTexture->index);
+                    }
+                    if (pMat->emissiveFactor.size() >= 3) {
+                        primData.emissiveFactor = glm::vec3(
+                            static_cast<float>(pMat->emissiveFactor[0]),
+                            static_cast<float>(pMat->emissiveFactor[1]),
+                            static_cast<float>(pMat->emissiveFactor[2]));
                     }
                 }
             }
@@ -619,31 +852,11 @@ void* BgfxPrepareRendererResources::prepareInMainThread(
     pGpuResources->textures.reserve(pLoadData->textures.size());
     pGpuResources->primitives.reserve(pLoadData->primitives.size());
 
-    // Upload textures to bgfx.
     for (const PreparedTextureData& texData : pLoadData->textures) {
-        if (texData.width == 0 || texData.height == 0 || texData.rgbaPixels.empty()) {
-            pGpuResources->textures.push_back(BGFX_INVALID_HANDLE);
-            continue;
-        }
-
-        const bgfx::Memory* mem = bgfx::copy(
-            texData.rgbaPixels.data(),
-            static_cast<uint32_t>(texData.rgbaPixels.size()));
-
-        bgfx::TextureHandle texHandle = bgfx::createTexture2D(
-            texData.width,
-            texData.height,
-            false,
-            1,
-            bgfx::TextureFormat::RGBA8,
-            texData.samplerFlags,
-            mem);
-
-        pGpuResources->textures.push_back(texHandle);
+        pGpuResources->textures.push_back(createTexture2DHelper(texData));
     }
 
-    // Upload vertex and index buffers to bgfx.
-    for (const PreparedPrimitiveData& primData : pLoadData->primitives) {
+    for (PreparedPrimitiveData& primData : pLoadData->primitives) {
         if (primData.vertices.empty()) {
             continue;
         }
@@ -651,8 +864,16 @@ void* BgfxPrepareRendererResources::prepareInMainThread(
         BgfxPrimitiveRenderResource gpuPrim;
         gpuPrim.modelToEcef = primData.modelToEcef;
         gpuPrim.baseColorFactor = primData.baseColorFactor;
-        gpuPrim.textureIndex = primData.textureIndex;
+        gpuPrim.metallicFactor = primData.metallicFactor;
+        gpuPrim.roughnessFactor = primData.roughnessFactor;
+        gpuPrim.normalScale = primData.normalScale;
+        gpuPrim.emissiveFactor = primData.emissiveFactor;
+        gpuPrim.baseColorTexIndex = primData.baseColorTexIndex;
+        gpuPrim.metallicRoughnessTexIndex = primData.metallicRoughnessTexIndex;
+        gpuPrim.normalTexIndex = primData.normalTexIndex;
+        gpuPrim.emissiveTexIndex = primData.emissiveTexIndex;
         gpuPrim.doubleSided = primData.doubleSided;
+        gpuPrim.picking = std::move(primData.picking);
 
         const bgfx::Memory* vbMem = bgfx::copy(
             primData.vertices.data(),
@@ -672,7 +893,7 @@ void* BgfxPrepareRendererResources::prepareInMainThread(
         }
 
         if (bgfx::isValid(gpuPrim.vbh)) {
-            pGpuResources->primitives.push_back(gpuPrim);
+            pGpuResources->primitives.push_back(std::move(gpuPrim));
         } else if (bgfx::isValid(gpuPrim.ibh)) {
             bgfx::destroy(gpuPrim.ibh);
         }
@@ -710,38 +931,108 @@ void BgfxPrepareRendererResources::free(
 }
 
 void BgfxPrepareRendererResources::attachRasterInMainThread(
-    const Cesium3DTilesSelection::Tile& /*tile*/,
-    int32_t /*overlayTextureCoordinateID*/,
+    const Cesium3DTilesSelection::Tile& tile,
+    int32_t overlayTextureCoordinateID,
     const CesiumRasterOverlays::RasterOverlayTile& /*rasterTile*/,
-    void* /*pMainThreadRendererResources*/,
-    const glm::dvec2& /*translation*/,
-    const glm::dvec2& /*scale*/) {
-    // Raster overlays are planned for Phase 2.
+    void* pMainThreadRendererResources,
+    const glm::dvec2& translation,
+    const glm::dvec2& scale) {
+    if (overlayTextureCoordinateID < 0 ||
+        static_cast<size_t>(overlayTextureCoordinateID) >= BgfxTileRenderResources::kMaxRasterOverlays) {
+        return;
+    }
+
+    const Cesium3DTilesSelection::TileRenderContent* pRenderContent =
+        tile.getContent().getRenderContent();
+    if (!pRenderContent) {
+        return;
+    }
+
+    auto* pTileResources =
+        static_cast<BgfxTileRenderResources*>(pRenderContent->getRenderResources());
+    const auto* pRasterResources =
+        static_cast<const BgfxRasterOverlayResource*>(pMainThreadRendererResources);
+    if (!pTileResources || !pRasterResources || !bgfx::isValid(pRasterResources->texture)) {
+        return;
+    }
+
+    AttachedRasterOverlay& slot =
+        pTileResources->rasterOverlays[static_cast<size_t>(overlayTextureCoordinateID)];
+    slot.texture = pRasterResources->texture;
+    slot.translation = glm::vec2(static_cast<float>(translation.x), static_cast<float>(translation.y));
+    slot.scale = glm::vec2(static_cast<float>(scale.x), static_cast<float>(scale.y));
+    slot.active = true;
 }
 
 void BgfxPrepareRendererResources::detachRasterInMainThread(
-    const Cesium3DTilesSelection::Tile& /*tile*/,
-    int32_t /*overlayTextureCoordinateID*/,
+    const Cesium3DTilesSelection::Tile& tile,
+    int32_t overlayTextureCoordinateID,
     const CesiumRasterOverlays::RasterOverlayTile& /*rasterTile*/,
     void* /*pMainThreadRendererResources*/) noexcept {
-    // Raster overlays are planned for Phase 2.
+    if (overlayTextureCoordinateID < 0 ||
+        static_cast<size_t>(overlayTextureCoordinateID) >= BgfxTileRenderResources::kMaxRasterOverlays) {
+        return;
+    }
+
+    const Cesium3DTilesSelection::TileRenderContent* pRenderContent =
+        tile.getContent().getRenderContent();
+    if (!pRenderContent) {
+        return;
+    }
+
+    auto* pTileResources =
+        static_cast<BgfxTileRenderResources*>(pRenderContent->getRenderResources());
+    if (!pTileResources) {
+        return;
+    }
+
+    pTileResources->rasterOverlays[static_cast<size_t>(overlayTextureCoordinateID)] =
+        AttachedRasterOverlay{};
 }
 
 void* BgfxPrepareRendererResources::prepareRasterInLoadThread(
-    CesiumImage::ImageAsset& /*image*/,
+    CesiumImage::ImageAsset& image,
     const std::any& /*rendererOptions*/) {
-    return nullptr;
+    auto pPrepared = std::make_unique<PreparedTextureData>();
+    if (!prepareImageAsset(image, *pPrepared)) {
+        return nullptr;
+    }
+    pPrepared->samplerFlags = BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP;
+    return pPrepared.release();
 }
 
 void* BgfxPrepareRendererResources::prepareRasterInMainThread(
     CesiumRasterOverlays::RasterOverlayTile& /*rasterTile*/,
-    void* /*pLoadThreadResult*/) {
-    return nullptr;
+    void* pLoadThreadResult) {
+    if (!pLoadThreadResult) {
+        return nullptr;
+    }
+
+    std::unique_ptr<PreparedTextureData> pPrepared(
+        static_cast<PreparedTextureData*>(pLoadThreadResult));
+
+    auto pResource = std::make_unique<BgfxRasterOverlayResource>();
+    pResource->texture = createTexture2DHelper(*pPrepared);
+    if (!bgfx::isValid(pResource->texture)) {
+        return nullptr;
+    }
+    return pResource.release();
 }
 
 void BgfxPrepareRendererResources::freeRaster(
     const CesiumRasterOverlays::RasterOverlayTile& /*rasterTile*/,
-    void* /*pLoadThreadResult*/,
-    void* /*pMainThreadResult*/) noexcept {}
+    void* pLoadThreadResult,
+    void* pMainThreadResult) noexcept {
+    if (pLoadThreadResult) {
+        delete static_cast<PreparedTextureData*>(pLoadThreadResult);
+    }
+    if (pMainThreadResult) {
+        auto* pResource = static_cast<BgfxRasterOverlayResource*>(pMainThreadResult);
+        if (bgfx::isValid(pResource->texture)) {
+            bgfx::destroy(pResource->texture);
+        }
+        delete pResource;
+    }
+}
 
 } // namespace cesium_bgfx
