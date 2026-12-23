@@ -1,7 +1,5 @@
 #include "BgfxContext.h"
 
-#include <bgfx/platform.h>
-
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 
@@ -79,29 +77,32 @@ bool BgfxContext::init(
     bgfx::Init init{};
     init.type = rendererType;
     init.vendorId = BGFX_PCI_ID_NONE;
-    init.resolution.width = _width;
-    init.resolution.height = _height;
-    init.resolution.reset = _resetFlags;
+    init.reset = _resetFlags;
+
+    _swapChain = bgfx::SwapChain{};
+    _swapChain.width = _width;
+    _swapChain.height = _height;
 
 #if defined(_WIN32)
-    init.platformData.nwh = glfwGetWin32Window(_window);
+    _swapChain.nwh = glfwGetWin32Window(_window);
 #elif defined(__APPLE__)
-    init.platformData.nwh = glfwGetCocoaWindow(_window);
+    _swapChain.nwh = glfwGetCocoaWindow(_window);
 #else
 #if defined(GLFW_VERSION_MINOR) && (GLFW_VERSION_MINOR >= 4)
     if (glfwGetPlatform() == GLFW_PLATFORM_WAYLAND) {
-        init.platformData.ndt = glfwGetWaylandDisplay();
-        init.platformData.nwh = glfwGetWaylandWindow(_window);
         init.platformData.type = bgfx::NativeWindowHandleType::Wayland;
+        _swapChain.ndt = glfwGetWaylandDisplay();
+        _swapChain.nwh = glfwGetWaylandWindow(_window);
     } else
 #endif
     {
-        init.platformData.ndt = glfwGetX11Display();
-        init.platformData.nwh = reinterpret_cast<void*>(
-            static_cast<uintptr_t>(glfwGetX11Window(_window)));
         init.platformData.type = bgfx::NativeWindowHandleType::Default;
+        _swapChain.ndt = glfwGetX11Display();
+        _swapChain.nwh = reinterpret_cast<void*>(
+            static_cast<uintptr_t>(glfwGetX11Window(_window)));
     }
 #endif
+    init.swapChain = _swapChain;
 
     if (!bgfx::init(init)) {
         std::fprintf(stderr, "Failed to initialize bgfx.\n");
@@ -162,7 +163,9 @@ void BgfxContext::handleResizeIfNeeded() {
     if (newWidth != _width || newHeight != _height) {
         _width = newWidth;
         _height = newHeight;
-        bgfx::reset(_width, _height, _resetFlags);
+        _swapChain.width = _width;
+        _swapChain.height = _height;
+        bgfx::reset(_resetFlags, &_swapChain);
         bgfx::setViewRect(0, 0, 0, static_cast<uint16_t>(_width), static_cast<uint16_t>(_height));
     }
 }

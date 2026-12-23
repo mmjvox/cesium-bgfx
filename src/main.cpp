@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <thread>
@@ -167,6 +168,15 @@ int main(int argc, char** argv) {
 
     CesiumCurl::CurlAssetAccessorOptions curlOptions{};
     curlOptions.userAgent = "cesium-bgfx/0.1";
+    for (const char* caPath : {
+             "/etc/ssl/certs/ca-certificates.crt",
+             "/etc/pki/tls/certs/ca-bundle.crt",
+             "/etc/ssl/cert.pem"}) {
+        if (std::filesystem::exists(caPath)) {
+            curlOptions.certificateFile = caPath;
+            break;
+        }
+    }
     auto pAssetAccessor = std::make_shared<CesiumCurl::CurlAssetAccessor>(curlOptions);
 
     auto pRendererResources = std::make_shared<cesium_bgfx::BgfxPrepareRendererResources>();
@@ -257,6 +267,8 @@ int main(int argc, char** argv) {
         uint32_t renderedTiles = 0;
         uint32_t drawCalls = 0;
 
+        asyncSystem.dispatchMainThreadTasks();
+
         if (tileset) {
             const std::vector<Cesium3DTilesSelection::ViewState> frustums = {
                 camera.createCesiumViewState(width, height)};
@@ -336,8 +348,6 @@ int main(int argc, char** argv) {
                     ++drawCalls;
                 }
             }
-        } else {
-            asyncSystem.dispatchMainThreadTasks();
         }
 
         // Minimal HUD overlay via bgfx debug text.

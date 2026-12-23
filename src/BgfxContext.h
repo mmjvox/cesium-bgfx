@@ -46,6 +46,7 @@ private:
     uint32_t _width = 0;
     uint32_t _height = 0;
     uint32_t _resetFlags = BGFX_RESET_VSYNC | BGFX_RESET_MSAA_X4;
+    bgfx::SwapChain _swapChain{};
     bool _bgfxInitialized = false;
 };
 
