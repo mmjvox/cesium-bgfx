@@ -74,6 +74,9 @@ public:
     void onScroll(double yOffset);
 
 private:
+    // Slide the target along the ground, relative to the current heading.
+    // Arguments are angles (radians of arc on the globe).
+    void moveTarget(double right, double forward);
     void recomputePose();
     void updateNearFarPlanes();
 

@@ -4,9 +4,11 @@
 #include <CesiumAsync/AsyncSystem.h>
 #include <CesiumGltf/AccessorView.h>
 #include <CesiumGltf/ExtensionExtMeshFeatures.h>
+#include <CesiumGltf/ExtensionKhrMaterialsUnlit.h>
 #include <CesiumGltf/Model.h>
 #include <CesiumGltfContent/GltfUtilities.h>
 #include <CesiumImage/ImageAsset.h>
+#include <CesiumImage/ImageDecoder.h>
 #include <CesiumRasterOverlays/RasterOverlayTile.h>
 
 #include <glm/gtc/matrix_transform.hpp>
@@ -16,6 +18,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <unordered_map>
 
@@ -28,7 +31,8 @@ struct PreparedTextureData {
     uint16_t height = 0;
     bgfx::TextureFormat::Enum format = bgfx::TextureFormat::RGBA8;
     uint64_t samplerFlags = 0;
-    std::vector<uint8_t> data;
+    bool hasMips = false;
+    std::vector<uint8_t> data; // all mip levels, largest first, tightly packed
 };
 
 struct PreparedPrimitiveData {
@@ -48,6 +52,9 @@ struct PreparedPrimitiveData {
     int32_t normalTexIndex = -1;
     int32_t emissiveTexIndex = -1;
     bool doubleSided = false;
+    float alphaCutoff = -1.0f;
+    bool alphaBlend = false;
+    bool unlit = false;
 
     PickingPrimitiveData picking;
 };
@@ -129,6 +136,30 @@ bgfx::TextureFormat::Enum mapCompressedFormat(CesiumImage::GpuCompressedPixelFor
     }
 }
 
+// Appends `pixelCount` pixels of an 8-bit image with 1-4 channels as RGBA8.
+void appendAsRgba8(
+    const uint8_t* src,
+    size_t pixelCount,
+    int32_t channels,
+    std::vector<uint8_t>& out) {
+    const size_t start = out.size();
+    out.resize(start + pixelCount * 4);
+    uint8_t* dst = out.data() + start;
+
+    if (channels == 4) {
+        std::memcpy(dst, src, pixelCount * 4);
+        return;
+    }
+    for (size_t i = 0; i < pixelCount; ++i, dst += 4, src += channels) {
+        dst[0] = src[0];
+        dst[1] = channels == 3 ? src[1] : src[0];
+        dst[2] = channels == 3 ? src[2] : src[0];
+        dst[3] = channels == 2 ? src[1] : 255;
+    }
+}
+
+// Copies the image (with its full mip chain when one is available or can be
+// generated) into a tightly packed buffer that bgfx can upload directly.
 bool prepareImageAsset(
     const CesiumImage::ImageAsset& image,
     PreparedTextureData& outTex) {
@@ -141,73 +172,64 @@ bool prepareImageAsset(
     outTex.width = static_cast<uint16_t>(image.width);
     outTex.height = static_cast<uint16_t>(image.height);
 
-    // Handle GPU-compressed formats (e.g. KTX2 / Basis Universal transcoded by cesium-native).
-    if (image.compressedPixelFormat != CesiumImage::GpuCompressedPixelFormat::NONE) {
-        const bgfx::TextureFormat::Enum bgfxFmt = mapCompressedFormat(image.compressedPixelFormat);
-        if (bgfxFmt == bgfx::TextureFormat::Count) {
+    const bool compressed =
+        image.compressedPixelFormat != CesiumImage::GpuCompressedPixelFormat::NONE;
+    if (compressed) {
+        // GPU-compressed (e.g. KTX2 / Basis Universal transcoded by cesium-native).
+        outTex.format = mapCompressedFormat(image.compressedPixelFormat);
+        if (outTex.format == bgfx::TextureFormat::Count) {
             return false;
-        }
-        outTex.format = bgfxFmt;
-
-        // Upload mip 0 (full resolution). If mipPositions is populated, take the first mip slice.
-        size_t byteOffset = 0;
-        size_t byteSize = image.pixelData.size();
-        if (!image.mipPositions.empty()) {
-            byteOffset = image.mipPositions[0].byteOffset;
-            byteSize = image.mipPositions[0].byteSize;
-        }
-        if (byteOffset + byteSize > image.pixelData.size() || byteSize == 0) {
-            return false;
-        }
-
-        outTex.data.resize(byteSize);
-        std::memcpy(outTex.data.data(), image.pixelData.data() + byteOffset, byteSize);
-        return true;
-    }
-
-    // Uncompressed 8-bit image -> convert to RGBA8.
-    if (image.bytesPerChannel != 1) {
-        return false;
-    }
-
-    const size_t pixelCount =
-        static_cast<size_t>(image.width) * static_cast<size_t>(image.height);
-    const size_t expectedInputBytes = pixelCount * static_cast<size_t>(image.channels);
-    if (image.pixelData.size() < expectedInputBytes) {
-        return false;
-    }
-
-    outTex.format = bgfx::TextureFormat::RGBA8;
-    outTex.data.resize(pixelCount * 4);
-    const auto* src = reinterpret_cast<const uint8_t*>(image.pixelData.data());
-    uint8_t* dst = outTex.data.data();
-
-    if (image.channels == 4) {
-        std::memcpy(dst, src, pixelCount * 4);
-    } else if (image.channels == 3) {
-        for (size_t i = 0; i < pixelCount; ++i) {
-            dst[i * 4 + 0] = src[i * 3 + 0];
-            dst[i * 4 + 1] = src[i * 3 + 1];
-            dst[i * 4 + 2] = src[i * 3 + 2];
-            dst[i * 4 + 3] = 255;
-        }
-    } else if (image.channels == 2) {
-        for (size_t i = 0; i < pixelCount; ++i) {
-            dst[i * 4 + 0] = src[i * 2 + 0];
-            dst[i * 4 + 1] = src[i * 2 + 0];
-            dst[i * 4 + 2] = src[i * 2 + 0];
-            dst[i * 4 + 3] = src[i * 2 + 1];
-        }
-    } else if (image.channels == 1) {
-        for (size_t i = 0; i < pixelCount; ++i) {
-            const uint8_t v = src[i];
-            dst[i * 4 + 0] = v;
-            dst[i * 4 + 1] = v;
-            dst[i * 4 + 2] = v;
-            dst[i * 4 + 3] = 255;
         }
     } else {
-        return false;
+        if (image.bytesPerChannel != 1 || image.channels < 1 || image.channels > 4) {
+            return false;
+        }
+        outTex.format = bgfx::TextureFormat::RGBA8;
+    }
+
+    // Generate mips on a private copy: the source asset may be shared between
+    // tiles that are being prepared on other worker threads.
+    CesiumImage::ImageAsset generated;
+    const CesiumImage::ImageAsset* pSource = &image;
+    if (!compressed && image.mipPositions.empty()) {
+        generated = image;
+        if (!CesiumImage::ImageDecoder::generateMipMaps(generated)) {
+            pSource = &generated;
+        }
+    }
+
+    size_t fullChainLength = 1;
+    for (int32_t dim = std::max(image.width, image.height); dim > 1; dim >>= 1) {
+        ++fullChainLength;
+    }
+    // bgfx needs either the complete chain or just the base level.
+    outTex.hasMips = pSource->mipPositions.size() == fullChainLength;
+    const size_t levelCount = outTex.hasMips ? fullChainLength : 1;
+
+    for (size_t level = 0; level < levelCount; ++level) {
+        size_t byteOffset = 0;
+        size_t byteSize = pSource->pixelData.size();
+        if (!pSource->mipPositions.empty()) {
+            byteOffset = pSource->mipPositions[level].byteOffset;
+            byteSize = pSource->mipPositions[level].byteSize;
+        }
+        if (byteSize == 0 || byteOffset + byteSize > pSource->pixelData.size()) {
+            return false;
+        }
+        const auto* src =
+            reinterpret_cast<const uint8_t*>(pSource->pixelData.data()) + byteOffset;
+
+        if (compressed) {
+            outTex.data.insert(outTex.data.end(), src, src + byteSize);
+        } else {
+            const size_t pixelCount =
+                static_cast<size_t>(std::max(1, image.width >> level)) *
+                static_cast<size_t>(std::max(1, image.height >> level));
+            if (byteSize < pixelCount * static_cast<size_t>(image.channels)) {
+                return false;
+            }
+            appendAsRgba8(src, pixelCount, image.channels, outTex.data);
+        }
     }
 
     return true;
@@ -459,7 +481,7 @@ bgfx::TextureHandle createTexture2DHelper(const PreparedTextureData& texData) {
     return bgfx::createTexture2D(
         texData.width,
         texData.height,
-        false,
+        texData.hasMips,
         1,
         texData.format,
         texData.samplerFlags,
@@ -497,13 +519,6 @@ void BgfxPrepareRendererResources::initGpuResources() {
             bgfx::copy(&kWhitePixel, sizeof(kWhitePixel)));
         bgfx::setName(_fallbackWhiteTexture, "fallback_white_1x1");
     }
-    if (!bgfx::isValid(_fallbackBlackTexture)) {
-        static constexpr uint32_t kBlackPixel = 0xFF000000u; // ABGR: A=255, B=0, G=0, R=0
-        _fallbackBlackTexture = bgfx::createTexture2D(
-            1, 1, false, 1, bgfx::TextureFormat::RGBA8, BGFX_TEXTURE_NONE,
-            bgfx::copy(&kBlackPixel, sizeof(kBlackPixel)));
-        bgfx::setName(_fallbackBlackTexture, "fallback_black_1x1");
-    }
     if (!bgfx::isValid(_fallbackNormalTexture)) {
         static constexpr uint32_t kFlatNormal = 0xFFFF8080u; // ABGR: A=255, B=255(1.0), G=128(0.5), R=128(0.5)
         _fallbackNormalTexture = bgfx::createTexture2D(
@@ -521,7 +536,6 @@ void BgfxPrepareRendererResources::shutdownGpuResources() {
         }
     };
     destroyIfValid(_fallbackWhiteTexture);
-    destroyIfValid(_fallbackBlackTexture);
     destroyIfValid(_fallbackNormalTexture);
 }
 
@@ -682,6 +696,7 @@ BgfxPrepareRendererResources::prepareInLoadThread(
             }
 
             // TANGENT
+            bool hasTangents = false;
             if (auto tanIt = primitive.attributes.find("TANGENT");
                 tanIt != primitive.attributes.end()) {
                 CesiumGltf::AccessorView<glm::vec4> tanView(gltf, tanIt->second);
@@ -694,6 +709,7 @@ BgfxPrepareRendererResources::prepareInLoadThread(
                         primData.vertices[i].tz = t.z;
                         primData.vertices[i].tw = t.w;
                     }
+                    hasTangents = true;
                 }
             }
 
@@ -808,7 +824,15 @@ BgfxPrepareRendererResources::prepareInLoadThread(
                                 getOrPrepareTexture(pbr.metallicRoughnessTexture->index);
                         }
                     }
-                    if (pMat->normalTexture) {
+                    if (pMat->alphaMode == CesiumGltf::Material::AlphaMode::MASK) {
+                        primData.alphaCutoff = static_cast<float>(pMat->alphaCutoff);
+                    } else if (pMat->alphaMode == CesiumGltf::Material::AlphaMode::BLEND) {
+                        primData.alphaBlend = true;
+                    }
+                    primData.unlit =
+                        pMat->hasExtension<CesiumGltf::ExtensionKhrMaterialsUnlit>();
+                    // Without a tangent basis a normal map cannot be applied correctly.
+                    if (pMat->normalTexture && hasTangents) {
                         primData.normalTexIndex =
                             getOrPrepareTexture(pMat->normalTexture->index);
                         primData.normalScale = static_cast<float>(pMat->normalTexture->scale);
@@ -873,6 +897,9 @@ void* BgfxPrepareRendererResources::prepareInMainThread(
         gpuPrim.normalTexIndex = primData.normalTexIndex;
         gpuPrim.emissiveTexIndex = primData.emissiveTexIndex;
         gpuPrim.doubleSided = primData.doubleSided;
+        gpuPrim.alphaCutoff = primData.alphaCutoff;
+        gpuPrim.alphaBlend = primData.alphaBlend;
+        gpuPrim.unlit = primData.unlit;
         gpuPrim.picking = std::move(primData.picking);
 
         const bgfx::Memory* vbMem = bgfx::copy(
@@ -892,10 +919,19 @@ void* BgfxPrepareRendererResources::prepareInMainThread(
             gpuPrim.ibh = bgfx::createIndexBuffer(ibMem, BGFX_BUFFER_INDEX32);
         }
 
-        if (bgfx::isValid(gpuPrim.vbh)) {
+        // An indexed mesh without its index buffer would draw as garbage, so drop
+        // the primitive if either allocation fails (bgfx handle limits).
+        const bool indexed = !primData.indices16.empty() || !primData.indices32.empty();
+        if (bgfx::isValid(gpuPrim.vbh) && (!indexed || bgfx::isValid(gpuPrim.ibh))) {
             pGpuResources->primitives.push_back(std::move(gpuPrim));
-        } else if (bgfx::isValid(gpuPrim.ibh)) {
-            bgfx::destroy(gpuPrim.ibh);
+        } else {
+            std::fprintf(stderr, "[Renderer] Out of bgfx buffer handles; primitive skipped.\n");
+            if (bgfx::isValid(gpuPrim.vbh)) {
+                bgfx::destroy(gpuPrim.vbh);
+            }
+            if (bgfx::isValid(gpuPrim.ibh)) {
+                bgfx::destroy(gpuPrim.ibh);
+            }
         }
     }
 

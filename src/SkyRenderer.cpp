@@ -98,8 +98,7 @@ void SkyRenderer::render(
     const glm::vec4 uRight(right, static_cast<float>(tanHalfFovX));
     const glm::vec4 uUp(up, static_cast<float>(tanHalfFovY));
     const glm::vec4 uLocalUp(localUp, static_cast<float>(camera.getAltitudeMeters()));
-    const float originBottomLeft = bgfx::getCaps()->originBottomLeft ? 1.0f : 0.0f;
-    const glm::vec4 uSun(sunDirectionEcef, originBottomLeft);
+    const glm::vec4 uSun(sunDirectionEcef, 0.0f);
 
     bgfx::setUniform(_uSkyForward, glm::value_ptr(uForward));
     bgfx::setUniform(_uSkyRight,   glm::value_ptr(uRight));

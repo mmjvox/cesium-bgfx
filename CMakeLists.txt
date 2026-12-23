@@ -181,3 +181,25 @@ if(UNIX AND NOT APPLE)
     find_package(X11 REQUIRED)
     target_link_libraries(cesium-bgfx PRIVATE ${X11_LIBRARIES} pthread dl)
 endif()
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(cesium-bgfx PRIVATE -Wall -Wextra)
+elseif(MSVC)
+    target_compile_options(cesium-bgfx PRIVATE /W4)
+endif()
+
+# ------------------------------------------------------------------------------
+# 6. Tests (no window or GPU needed)
+# ------------------------------------------------------------------------------
+option(CESIUM_BGFX_BUILD_TESTS "Build cesium-bgfx unit tests" ON)
+if(CESIUM_BGFX_BUILD_TESTS)
+    enable_testing()
+    add_executable(camera-test tests/camera_test.cpp src/GlobeCamera.cpp)
+    target_include_directories(camera-test PRIVATE src)
+    target_link_libraries(camera-test PRIVATE
+        Cesium3DTilesSelection
+        CesiumGeospatial
+        glfw
+    )
+    add_test(NAME camera COMMAND camera-test)
+endif()

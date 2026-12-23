@@ -60,6 +60,9 @@ struct BgfxPrimitiveRenderResource {
     float normalScale = 1.0f;
     glm::vec3 emissiveFactor{0.0f, 0.0f, 0.0f};
     bool doubleSided = false;
+    float alphaCutoff = -1.0f; // >= 0 only for alphaMode MASK
+    bool alphaBlend = false;   // alphaMode BLEND
+    bool unlit = false;        // KHR_materials_unlit
 
     PickingPrimitiveData picking;
 };
@@ -94,9 +97,6 @@ public:
 
     bgfx::TextureHandle getFallbackWhiteTexture() const noexcept {
         return _fallbackWhiteTexture;
-    }
-    bgfx::TextureHandle getFallbackBlackTexture() const noexcept {
-        return _fallbackBlackTexture;
     }
     bgfx::TextureHandle getFallbackNormalTexture() const noexcept {
         return _fallbackNormalTexture;
@@ -150,7 +150,6 @@ public:
 private:
     bgfx::VertexLayout _vertexLayout;
     bgfx::TextureHandle _fallbackWhiteTexture  = BGFX_INVALID_HANDLE;
-    bgfx::TextureHandle _fallbackBlackTexture  = BGFX_INVALID_HANDLE;
     bgfx::TextureHandle _fallbackNormalTexture = BGFX_INVALID_HANDLE;
 };
 

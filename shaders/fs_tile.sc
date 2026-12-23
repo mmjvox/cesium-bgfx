@@ -12,6 +12,7 @@ SAMPLER2D(s_texOverlay1, 5);
 uniform vec4 u_baseColorFactor;
 uniform vec4 u_pbrFactors;         // x = metallic, y = roughness, z = normalScale, w = hasNormalMap (>0.5)
 uniform vec4 u_emissiveFactor;     // xyz = emissive factor, w = unused
+uniform vec4 u_materialFlags;      // x = alphaCutoff (<0 = no mask), y = unlit (>0.5), z = blend (>0.5)
 uniform vec4 u_sunDirIntensity;    // xyz = world/ECEF-relative normalized sun dir, w = sun intensity
 uniform vec4 u_sunColorAmbient;    // xyz = sun color, w = hemispheric ambient strength
 uniform vec4 u_overlay0Transform;  // xy = translation, zw = scale
@@ -64,9 +65,26 @@ float geometrySmith(vec3 N, vec3 V, vec3 L, float roughness)
            geometrySchlickGGX(max(dot(N, L), 0.0), roughness);
 }
 
+// cesium-native overlay coordinates have v = 0 at the south edge, while the
+// raster images are stored north row first.
+vec2 overlayTexCoord(vec2 uv, vec4 transform)
+{
+    vec2 st = uv * transform.zw + transform.xy;
+    return vec2(st.x, 1.0 - st.y);
+}
+
 vec3 fresnelSchlick(float cosTheta, vec3 F0)
 {
     return F0 + (1.0 - F0) * pow(clamp(1.0 - cosTheta, 0.0, 1.0), 5.0);
+}
+
+// Distance & altitude-scaled atmospheric horizon haze (aerial perspective)
+vec3 applyHaze(vec3 color, float dist)
+{
+    float altFade = 1.0 - smoothstep(50000.0, 2000000.0, u_overlayFlags.z);
+    float fogFactor = (1.0 - exp(-dist * u_overlayFlags.w)) * altFade * 0.75;
+    vec3 horizonColor = srgbToLinear(vec3(0.55, 0.72, 0.90));
+    return mix(color, horizonColor, clamp(fogFactor, 0.0, 0.85));
 }
 
 void main()
@@ -74,18 +92,30 @@ void main()
     vec4 texBase = texture2D(s_texColor, v_texcoord0);
     vec4 baseColor = vec4(srgbToLinear(texBase.rgb), texBase.a) * u_baseColorFactor * v_color0;
 
+    if (u_materialFlags.x >= 0.0 && baseColor.a < u_materialFlags.x) {
+        discard;
+    }
+    float alpha = u_materialFlags.z > 0.5 ? baseColor.a : 1.0;
+
     // Drape Raster Overlays (converted to linear)
     if (u_overlayFlags.x > 0.001) {
-        vec2 uv0 = v_overlayUv.xy * u_overlay0Transform.zw + u_overlay0Transform.xy;
+        vec2 uv0 = overlayTexCoord(v_overlayUv.xy, u_overlay0Transform);
         vec4 ov0 = texture2D(s_texOverlay0, uv0);
         float a0 = ov0.a * u_overlayFlags.x;
         baseColor.rgb = mix(baseColor.rgb, srgbToLinear(ov0.rgb), a0);
     }
     if (u_overlayFlags.y > 0.001) {
-        vec2 uv1 = v_overlayUv.zw * u_overlay1Transform.zw + u_overlay1Transform.xy;
+        vec2 uv1 = overlayTexCoord(v_overlayUv.zw, u_overlay1Transform);
         vec4 ov1 = texture2D(s_texOverlay1, uv1);
         float a1 = ov1.a * u_overlayFlags.y;
         baseColor.rgb = mix(baseColor.rgb, srgbToLinear(ov1.rgb), a1);
+    }
+
+    // KHR_materials_unlit (e.g. photogrammetry): lighting is already baked into
+    // the texture, so only apply the aerial haze.
+    if (u_materialFlags.y > 0.5) {
+        gl_FragColor = vec4(linearToSrgb(applyHaze(baseColor.rgb, length(v_worldPos))), alpha);
+        return;
     }
 
     // Metallic-Roughness (glTF stores roughness in G, metallic in B)
@@ -136,14 +166,9 @@ void main()
 
     vec3 color = ambient + Lo + emissive;
 
-    // Distance & altitude-scaled atmospheric horizon haze (aerial perspective)
-    float dist = length(v_worldPos);
-    float altFade = 1.0 - smoothstep(50000.0, 2000000.0, u_overlayFlags.z);
-    float fogFactor = (1.0 - exp(-dist * u_overlayFlags.w)) * altFade * 0.75;
-    vec3 horizonColor = srgbToLinear(vec3(0.55, 0.72, 0.90));
-    color = mix(color, horizonColor, clamp(fogFactor, 0.0, 0.85));
+    color = applyHaze(color, length(v_worldPos));
 
     // Tone mapping & gamma correction
     color = linearToSrgb(acesToneMap(color));
-    gl_FragColor = vec4(color, baseColor.a);
+    gl_FragColor = vec4(color, alpha);
 }

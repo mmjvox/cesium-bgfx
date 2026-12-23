@@ -6,16 +6,11 @@ uniform vec4 u_skyForward;   // xyz = camera forward ECEF
 uniform vec4 u_skyRight;     // xyz = camera right ECEF, w = tan(fovY * 0.5) * aspect
 uniform vec4 u_skyUp;        // xyz = camera up ECEF,    w = tan(fovY * 0.5)
 uniform vec4 u_skyLocalUp;   // xyz = local ellipsoid up at camera, w = altitudeMeters
-uniform vec4 u_skySunDir;    // xyz = sun direction ECEF, w = originBottomLeft (>0.5 for GL)
+uniform vec4 u_skySunDir;    // xyz = sun direction ECEF, w = unused
 
 void main()
 {
     vec2 ndc = v_texcoord0 * 2.0 - 1.0;
-    if (u_skySunDir.w < 0.5) {
-        // Direct3D / Vulkan / Metal top-left origin: flip Y so +1 is top of screen
-        ndc.y = -ndc.y;
-    }
-
     vec3 rayDir = normalize(
         u_skyForward.xyz +
         u_skyRight.xyz * (ndc.x * u_skyRight.w) +

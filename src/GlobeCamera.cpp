@@ -44,13 +44,7 @@ void scrollCallback(GLFWwindow* window, double /*xOffset*/, double yOffset) {
 }
 
 double wrapLongitude(double lonRad) {
-    while (lonRad > kPi) {
-        lonRad -= 2.0 * kPi;
-    }
-    while (lonRad < -kPi) {
-        lonRad += 2.0 * kPi;
-    }
-    return lonRad;
+    return std::remainder(lonRad, 2.0 * kPi);
 }
 
 } // namespace
@@ -135,16 +129,9 @@ void GlobeCamera::onCursorPos(double x, double y) {
         const double earthRadius = CesiumGeospatial::Ellipsoid::WGS84.getMaximumRadius();
         const double angularScale = (_distanceMeters / earthRadius) * 0.0018;
 
-        const double cosH = std::cos(_headingRad);
-        const double sinH = std::sin(_headingRad);
-
-        // Screen right (+dx) moves camera opposite to drag direction.
-        const double dNorth = (dy * cosH - dx * sinH) * angularScale;
-        const double dEast  = (-dx * cosH - dy * sinH) * angularScale;
-
-        const double cosLat = std::max(0.05, std::cos(_targetLatRad));
-        _targetLatRad = std::clamp(_targetLatRad + dNorth, -kMaxLatRad, kMaxLatRad);
-        _targetLonRad = wrapLongitude(_targetLonRad + dEast / cosLat);
+        // The ground follows the cursor: drag right moves the camera left,
+        // drag down moves it forward.
+        moveTarget(-dx * angularScale, dy * angularScale);
         recomputePose();
     }
 }
@@ -185,13 +172,7 @@ void GlobeCamera::update(
     }
 
     if (moveForward != 0.0 || moveRight != 0.0) {
-        const double cosH = std::cos(_headingRad);
-        const double sinH = std::sin(_headingRad);
-        const double dNorth = (moveForward * cosH - moveRight * sinH) * panSpeed;
-        const double dEast  = (moveForward * sinH + moveRight * cosH) * panSpeed;
-        const double cosLat = std::max(0.05, std::cos(_targetLatRad));
-        _targetLatRad = std::clamp(_targetLatRad + dNorth, -kMaxLatRad, kMaxLatRad);
-        _targetLonRad = wrapLongitude(_targetLonRad + dEast / cosLat);
+        moveTarget(moveRight * panSpeed, moveForward * panSpeed);
         changed = true;
     }
 
@@ -217,6 +198,16 @@ void GlobeCamera::update(
     if (changed) {
         recomputePose();
     }
+}
+
+void GlobeCamera::moveTarget(double right, double forward) {
+    const double cosH = std::cos(_headingRad);
+    const double sinH = std::sin(_headingRad);
+    const double north = forward * cosH - right * sinH;
+    const double east = forward * sinH + right * cosH;
+    const double cosLat = std::max(0.05, std::cos(_targetLatRad));
+    _targetLatRad = std::clamp(_targetLatRad + north, -kMaxLatRad, kMaxLatRad);
+    _targetLonRad = wrapLongitude(_targetLonRad + east / cosLat);
 }
 
 void GlobeCamera::recomputePose() {
@@ -273,8 +264,12 @@ void GlobeCamera::updateNearFarPlanes() {
     const double r = ellipsoid.getMaximumRadius();
     const double horizon = std::sqrt(
         std::max(0.0, (r + _altitudeMeters) * (r + _altitudeMeters) - r * r));
+    // Mountains remain visible well beyond the ellipsoid horizon: add the
+    // distance at which a 9 km peak drops below it.
+    constexpr double kMaxTerrainHeight = 9000.0;
+    const double peakHorizon = std::sqrt(2.0 * r * kMaxTerrainHeight);
     _farPlane = std::clamp(
-        std::max(horizon * 1.5, _nearPlane * 10000.0),
+        std::max(horizon + peakHorizon, _nearPlane * 10000.0),
         10000.0,
         100000000.0);
 }

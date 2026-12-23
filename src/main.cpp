@@ -28,8 +28,10 @@
 #include <glm/mat3x3.hpp>
 #include <glm/mat4x4.hpp>
 
+#include <charconv>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -41,6 +43,13 @@
 namespace {
 
 constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
+
+// Set by SIGINT / SIGTERM so the render loop can exit and release resources.
+volatile std::sig_atomic_t gQuitRequested = 0;
+
+extern "C" void requestQuit(int /*signal*/) {
+    gQuitRequested = 1;
+}
 
 void printUsage(const char* argv0) {
     std::printf(
@@ -61,110 +70,136 @@ void printUsage(const char* argv0) {
         argv0);
 }
 
-bool parseArgs(int argc, char** argv, cesium_bgfx::AppConfig& config) {
+enum class ParseResult { Run, Exit, Error };
+
+// Whole-string numeric parsing: rejects trailing junk, overflow, inf and nan.
+template <typename T>
+bool parseNumber(const std::string& text, T& out) {
+    T value{};
+    const char* end = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), end, value);
+    if (ec != std::errc() || ptr != end) {
+        return false;
+    }
+    if constexpr (std::is_floating_point_v<T>) {
+        if (!std::isfinite(value)) {
+            return false;
+        }
+    }
+    out = value;
+    return true;
+}
+
+bool parseRenderer(const std::string& name, bgfx::RendererType::Enum& out) {
+    if (name == "gl" || name == "opengl") {
+        out = bgfx::RendererType::OpenGL;
+    } else if (name == "vk" || name == "vulkan") {
+        out = bgfx::RendererType::Vulkan;
+    } else if (name == "mtl" || name == "metal") {
+        out = bgfx::RendererType::Metal;
+    } else if (name == "d3d11" || name == "dx11") {
+        out = bgfx::RendererType::Direct3D11;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+ParseResult parseArgs(int argc, char** argv, cesium_bgfx::AppConfig& config) {
     if (const char* envToken = std::getenv("CESIUM_ION_TOKEN")) {
         config.ionAccessToken = envToken;
     }
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        auto requireValue = [&](const char* name) -> const char* {
-            if (i + 1 >= argc) {
-                std::fprintf(stderr, "Missing value for %s\n", name);
-                return nullptr;
-            }
-            return argv[++i];
-        };
-
         if (arg == "--help" || arg == "-h") {
             printUsage(argv[0]);
-            return false;
-        } else if (arg == "--url") {
-            if (const char* v = requireValue("--url")) {
-                config.tilesetUrl = v;
-            } else {
-                return false;
-            }
-        } else if (arg == "--ion-asset") {
-            if (const char* v = requireValue("--ion-asset")) {
-                config.ionAssetId = std::stoll(v);
-            } else {
-                return false;
-            }
-        } else if (arg == "--ion-token") {
-            if (const char* v = requireValue("--ion-token")) {
-                config.ionAccessToken = v;
-            } else {
-                return false;
-            }
-        } else if (arg == "--overlay-ion") {
-            if (const char* v = requireValue("--overlay-ion")) {
-                config.overlayIonAssetId = std::stoll(v);
-            } else {
-                return false;
-            }
-        } else if (arg == "--overlay-tms") {
-            if (const char* v = requireValue("--overlay-tms")) {
-                config.overlayTmsUrl = v;
-            } else {
-                return false;
-            }
-        } else if (arg == "--sun-az") {
-            if (const char* v = requireValue("--sun-az")) {
-                config.sunAzimuthDeg = std::stod(v);
-            } else {
-                return false;
-            }
-        } else if (arg == "--sun-el") {
-            if (const char* v = requireValue("--sun-el")) {
-                config.sunElevationDeg = std::stod(v);
-            } else {
-                return false;
-            }
-        } else if (arg == "--lon") {
-            if (const char* v = requireValue("--lon")) {
-                config.initialLongitudeDeg = std::stod(v);
-            } else {
-                return false;
-            }
-        } else if (arg == "--lat") {
-            if (const char* v = requireValue("--lat")) {
-                config.initialLatitudeDeg = std::stod(v);
-            } else {
-                return false;
-            }
-        } else if (arg == "--dist") {
-            if (const char* v = requireValue("--dist")) {
-                config.initialDistance = std::stod(v);
-            } else {
-                return false;
-            }
-        } else if (arg == "--renderer") {
-            const char* v = requireValue("--renderer");
-            if (!v) {
-                return false;
-            }
-            const std::string r = v;
-            if (r == "gl" || r == "opengl") {
-                config.rendererType = bgfx::RendererType::OpenGL;
-            } else if (r == "vk" || r == "vulkan") {
-                config.rendererType = bgfx::RendererType::Vulkan;
-            } else if (r == "mtl" || r == "metal") {
-                config.rendererType = bgfx::RendererType::Metal;
-            } else if (r == "d3d11" || r == "dx11") {
-                config.rendererType = bgfx::RendererType::Direct3D11;
-            } else {
-                std::fprintf(stderr, "Unknown renderer '%s'\n", v);
-                return false;
-            }
-        } else {
+            return ParseResult::Exit;
+        }
+
+        const bool known =
+            arg == "--url" || arg == "--ion-asset" || arg == "--ion-token" ||
+            arg == "--overlay-ion" || arg == "--overlay-tms" || arg == "--sun-az" ||
+            arg == "--sun-el" || arg == "--lon" || arg == "--lat" ||
+            arg == "--dist" || arg == "--renderer";
+        if (!known) {
             std::fprintf(stderr, "Unknown argument: %s\n", arg.c_str());
             printUsage(argv[0]);
-            return false;
+            return ParseResult::Error;
+        }
+        if (i + 1 >= argc) {
+            std::fprintf(stderr, "Missing value for %s\n", arg.c_str());
+            return ParseResult::Error;
+        }
+        const std::string value = argv[++i];
+
+        bool ok = true;
+        if (arg == "--url") {
+            config.tilesetUrl = value;
+        } else if (arg == "--ion-asset") {
+            ok = parseNumber(value, config.ionAssetId);
+        } else if (arg == "--ion-token") {
+            config.ionAccessToken = value;
+        } else if (arg == "--overlay-ion") {
+            ok = parseNumber(value, config.overlayIonAssetId);
+        } else if (arg == "--overlay-tms") {
+            config.overlayTmsUrl = value;
+        } else if (arg == "--sun-az") {
+            ok = parseNumber(value, config.sunAzimuthDeg);
+        } else if (arg == "--sun-el") {
+            ok = parseNumber(value, config.sunElevationDeg);
+        } else if (arg == "--lon") {
+            ok = parseNumber(value, config.initialLongitudeDeg);
+        } else if (arg == "--lat") {
+            ok = parseNumber(value, config.initialLatitudeDeg);
+        } else if (arg == "--dist") {
+            ok = parseNumber(value, config.initialDistance);
+        } else {
+            ok = parseRenderer(value, config.rendererType);
+        }
+        if (!ok) {
+            std::fprintf(stderr, "Invalid value for %s: '%s'\n", arg.c_str(), value.c_str());
+            return ParseResult::Error;
         }
     }
 
-    return true;
+    return ParseResult::Run;
+}
+
+// Credits arrive as HTML snippets; reduce them to plain text for the HUD. Logo
+// credits are images, so fall back to their alt text.
+std::string htmlToText(const std::string& html) {
+    std::string text;
+    size_t i = 0;
+    while (i < html.size()) {
+        if (html[i] != '<') {
+            text += html[i++];
+            continue;
+        }
+        const size_t end = html.find('>', i);
+        if (end == std::string::npos) {
+            break;
+        }
+        const std::string tag = html.substr(i, end - i);
+        const size_t alt = tag.find("alt=\"");
+        if (alt != std::string::npos) {
+            const size_t start = alt + 5;
+            text += tag.substr(start, tag.find('"', start) - start);
+        }
+        i = end + 1;
+    }
+    return text;
+}
+
+std::string collectCredits(CesiumUtility::CreditSystem& creditSystem) {
+    std::string line;
+    for (const CesiumUtility::Credit& credit : creditSystem.getSnapshot().currentCredits) {
+        const std::string text = htmlToText(creditSystem.getHtml(credit));
+        if (!text.empty()) {
+            line += (line.empty() ? "" : " | ") + text;
+        }
+    }
+    return line;
 }
 
 glm::vec3 computeSunDirectionEcef(
@@ -216,8 +251,9 @@ void logPickResult(const cesium_bgfx::PickResult& pick) {
 
 int main(int argc, char** argv) {
     cesium_bgfx::AppConfig config;
-    if (!parseArgs(argc, argv, config)) {
-        return 0;
+    const ParseResult parsed = parseArgs(argc, argv, config);
+    if (parsed != ParseResult::Run) {
+        return parsed == ParseResult::Exit ? 0 : 2;
     }
 
     // 1. Initialize GLFW window and bgfx graphics context.
@@ -229,6 +265,20 @@ int main(int argc, char** argv) {
             config.rendererType)) {
         return 1;
     }
+    if (config.rendererType != bgfx::RendererType::Count &&
+        bgfx::getRendererType() != config.rendererType) {
+        std::fprintf(
+            stderr,
+            "Warning: %s is unavailable here; using %s instead.\n",
+            bgfx::getRendererName(config.rendererType),
+            bgfx::getRendererName(bgfx::getRendererType()));
+    }
+
+    // Opaque geometry and sky go to the first view; blended geometry goes to a
+    // second one, drawn afterwards from far to near.
+    constexpr bgfx::ViewId kMainView = 0;
+    constexpr bgfx::ViewId kBlendView = 1;
+    bgfx::setViewMode(kBlendView, bgfx::ViewMode::DepthDescending);
 
     // 2. Load tile PBR shader program, sky renderer, and uniforms.
     bgfx::ProgramHandle tileProgram = bgfxContext.loadProgram("vs_tile", "fs_tile");
@@ -259,6 +309,7 @@ int main(int argc, char** argv) {
     bgfx::UniformHandle uOv1Transform    = bgfx::createUniform("u_overlay1Transform", bgfx::UniformType::Vec4);
     bgfx::UniformHandle uOverlayFlags    = bgfx::createUniform("u_overlayFlags",    bgfx::UniformType::Vec4);
     bgfx::UniformHandle uCameraUp        = bgfx::createUniform("u_cameraUp",        bgfx::UniformType::Vec4);
+    bgfx::UniformHandle uMaterialFlags   = bgfx::createUniform("u_materialFlags",   bgfx::UniformType::Vec4);
 
     // 3. Set up Cesium AsyncSystem, CurlAssetAccessor, and BgfxPrepareRendererResources.
     auto pTaskProcessor = std::make_shared<cesium_bgfx::ThreadPoolTaskProcessor>(config.workerThreads);
@@ -331,6 +382,8 @@ int main(int argc, char** argv) {
                 "IonOverlay",
                 config.overlayIonAssetId,
                 config.ionAccessToken));
+        } else if (config.overlayIonAssetId > 0) {
+            std::fprintf(stderr, "Warning: --overlay-ion needs --ion-token; overlay ignored.\n");
         } else if (!config.overlayTmsUrl.empty()) {
             std::printf("Attaching TMS Raster Overlay: %s\n", config.overlayTmsUrl.c_str());
             tileset->getOverlays().add(new CesiumRasterOverlays::TileMapServiceRasterOverlay(
@@ -361,8 +414,11 @@ int main(int argc, char** argv) {
     double pressMouseY = 0.0;
     std::vector<Cesium3DTilesSelection::Tile::ConstPointer> lastRenderedTiles;
 
+    std::signal(SIGINT, requestQuit);
+    std::signal(SIGTERM, requestQuit);
+
     // 6. Main render loop.
-    while (!glfwWindowShouldClose(bgfxContext.getWindow())) {
+    while (!gQuitRequested && !glfwWindowShouldClose(bgfxContext.getWindow())) {
         glfwPollEvents();
         GLFWwindow* window = bgfxContext.getWindow();
         if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS) {
@@ -415,12 +471,17 @@ int main(int argc, char** argv) {
         prevLeftClick = leftClick;
 
         if (triggerPick) {
+            // Cursor positions are in window coordinates, which differ from
+            // framebuffer pixels on scaled (HiDPI) displays.
+            int windowWidth = 0;
+            int windowHeight = 0;
+            glfwGetWindowSize(window, &windowWidth, &windowHeight);
             lastPick = cesium_bgfx::TilePicker::pick(
                 camera,
                 curMouseX,
                 curMouseY,
-                width,
-                height,
+                static_cast<uint32_t>(std::max(1, windowWidth)),
+                static_cast<uint32_t>(std::max(1, windowHeight)),
                 lastRenderedTiles);
             logPickResult(lastPick);
         }
@@ -437,12 +498,14 @@ int main(int argc, char** argv) {
         // Set RTE view (eye at origin) and altitude-adaptive perspective projection.
         const glm::mat4 viewRte = camera.getViewMatrixRte();
         const glm::mat4 proj = camera.getProjectionMatrix(width, height, homogeneousDepth);
-        bgfx::setViewTransform(0, glm::value_ptr(viewRte), glm::value_ptr(proj));
-        bgfx::setViewRect(0, 0, 0, static_cast<uint16_t>(width), static_cast<uint16_t>(height));
-        bgfx::touch(0);
+        for (const bgfx::ViewId view : {kMainView, kBlendView}) {
+            bgfx::setViewTransform(view, glm::value_ptr(viewRte), glm::value_ptr(proj));
+            bgfx::setViewRect(view, 0, 0, static_cast<uint16_t>(width), static_cast<uint16_t>(height));
+        }
+        bgfx::touch(kMainView);
 
         // Render procedural sky dome & horizon glow first (depth write off).
-        skyRenderer.render(0, camera, width, height, sunDirEcef);
+        skyRenderer.render(kMainView, camera, width, height, sunDirEcef);
 
         uint32_t renderedTiles = 0;
         uint32_t drawCalls = 0;
@@ -464,7 +527,6 @@ int main(int argc, char** argv) {
 
             const glm::dvec3 camPosEcef = camera.getPositionEcef();
             const bgfx::TextureHandle whiteTex  = pRendererResources->getFallbackWhiteTexture();
-            const bgfx::TextureHandle blackTex  = pRendererResources->getFallbackBlackTexture();
             const bgfx::TextureHandle normalTex = pRendererResources->getFallbackNormalTexture();
 
             for (const Cesium3DTilesSelection::Tile::ConstPointer& pTile :
@@ -524,7 +586,7 @@ int main(int argc, char** argv) {
                     bgfx::setTexture(0, uTexColor, resolveTex(prim.baseColorTexIndex, whiteTex));
                     bgfx::setTexture(1, uTexMR,    resolveTex(prim.metallicRoughnessTexIndex, whiteTex));
                     bgfx::setTexture(2, uTexNorm,  resolveTex(prim.normalTexIndex, normalTex));
-                    bgfx::setTexture(3, uTexEmis,  resolveTex(prim.emissiveTexIndex, blackTex));
+                    bgfx::setTexture(3, uTexEmis,  resolveTex(prim.emissiveTexIndex, whiteTex));
                     bgfx::setTexture(4, uTexOv0,   ov0.active ? ov0.texture : whiteTex);
                     bgfx::setTexture(5, uTexOv1,   ov1.active ? ov1.texture : whiteTex);
 
@@ -545,12 +607,19 @@ int main(int argc, char** argv) {
                     bgfx::setUniform(uOverlayFlags,    glm::value_ptr(ovFlags));
                     bgfx::setUniform(uCameraUp,        glm::value_ptr(camLocalUp));
 
+                    const glm::vec4 materialFlags(
+                        prim.alphaCutoff,
+                        prim.unlit ? 1.0f : 0.0f,
+                        prim.alphaBlend ? 1.0f : 0.0f,
+                        0.0f);
+                    bgfx::setUniform(uMaterialFlags,   glm::value_ptr(materialFlags));
+
                     uint64_t state =
                         BGFX_STATE_WRITE_RGB |
                         BGFX_STATE_WRITE_A |
-                        BGFX_STATE_WRITE_Z |
                         BGFX_STATE_DEPTH_TEST_LESS |
                         BGFX_STATE_MSAA;
+                    state |= prim.alphaBlend ? BGFX_STATE_BLEND_ALPHA : BGFX_STATE_WRITE_Z;
 
                     if (!prim.doubleSided) {
                         const double det = glm::determinant(glm::dmat3(prim.modelToEcef));
@@ -558,7 +627,12 @@ int main(int argc, char** argv) {
                     }
 
                     bgfx::setState(state);
-                    bgfx::submit(0, tileProgram);
+                    if (prim.alphaBlend) {
+                        const float distance = glm::length(glm::vec3(modelRteFloat[3]));
+                        bgfx::submit(kBlendView, tileProgram, static_cast<uint32_t>(distance));
+                    } else {
+                        bgfx::submit(kMainView, tileProgram);
+                    }
                     ++drawCalls;
                 }
             }
@@ -597,6 +671,14 @@ int main(int argc, char** argv) {
             0, 3, 0x08,
             "LMB=Pan | RMB=Orbit | Scroll=Zoom | Click/P=Pick | [/] & -/==Sun | R=Reset | ESC=Quit");
 
+        // Data providers (Cesium ion, Google) require their attribution on screen.
+        const std::string credits = collectCredits(*pCreditSystem);
+        if (!credits.empty()) {
+            const bgfx::Stats* stats = bgfx::getStats();
+            const uint16_t lastRow = stats->textHeight > 0 ? stats->textHeight - 1 : 0;
+            bgfx::dbgTextPrintf(0, lastRow, 0x0f, "%s", credits.c_str());
+        }
+
         bgfx::frame();
 
         if (!loggedRootTile && tileset && tileset->getRootTile()) {
@@ -608,6 +690,9 @@ int main(int argc, char** argv) {
 
     // 7. Clean shutdown: destroy Tileset and drain async destruction BEFORE bgfx::shutdown().
     if (tileset) {
+        // Release tile references first: they must not outlive the tileset.
+        lastRenderedTiles.clear();
+        lastPick.pTile = nullptr;
         auto destructionFuture = tileset->getAsyncDestructionCompleteEvent();
         tileset.reset();
         while (!destructionFuture.isReady()) {
@@ -625,6 +710,7 @@ int main(int argc, char** argv) {
             h = BGFX_INVALID_HANDLE;
         }
     };
+    destroyUniform(uMaterialFlags);
     destroyUniform(uCameraUp);
     destroyUniform(uOverlayFlags);
     destroyUniform(uOv1Transform);
