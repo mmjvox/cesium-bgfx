@@ -17,6 +17,10 @@
 #include <GLFW/glfw3native.h>
 #endif
 
+#include <bimg/bimg.h>
+#include <bx/file.h>
+
+#include <cstdarg>
 #include <cstdio>
 #include <fstream>
 #include <vector>
@@ -29,6 +33,80 @@ void glfwErrorCallback(int error, const char* description) {
     std::fprintf(stderr, "[GLFW Error %d] %s\n", error, description);
 }
 
+// Writes bgfx::requestScreenShot captures as PNG; everything else is default.
+struct ScreenshotCallback final : public bgfx::CallbackI {
+    void fatal(const char* filePath, uint16_t line, bgfx::Fatal::Enum, const char* str) override {
+        std::fprintf(stderr, "[bgfx fatal] %s:%u %s\n", filePath, line, str);
+        std::abort();
+    }
+    void traceVargs(const char*, uint16_t, const char*, va_list) override {}
+    void screenShot(
+        const char* filePath,
+        uint32_t width,
+        uint32_t height,
+        uint32_t pitch,
+        bgfx::TextureFormat::Enum format,
+        const void* data,
+        uint32_t /*size*/,
+        bool yflip) override {
+        bx::FileWriter writer;
+        bx::Error err;
+        if (!bx::open(&writer, filePath, false, &err)) {
+            std::fprintf(stderr, "Screenshot: cannot open %s\n", filePath);
+            return;
+        }
+        bimg::imageWritePng(
+            &writer,
+            width,
+            height,
+            pitch,
+            data,
+            static_cast<bimg::TextureFormat::Enum>(format),
+            yflip,
+            &err);
+        bx::close(&writer);
+        std::printf("Screenshot written: %s (%ux%u)\n", filePath, width, height);
+    }
+};
+
+ScreenshotCallback gScreenshotCallback;
+
+uint32_t msaaSwapChainFlag(uint32_t samples) {
+    if (samples >= 16) return BGFX_SWAP_CHAIN_MSAA_X16;
+    if (samples >= 8)  return BGFX_SWAP_CHAIN_MSAA_X8;
+    if (samples >= 4)  return BGFX_SWAP_CHAIN_MSAA_X4;
+    if (samples >= 2)  return BGFX_SWAP_CHAIN_MSAA_X2;
+    return 0;
+}
+
+uint32_t msaaFramebufferCap(uint32_t samples) {
+    if (samples >= 16) return BGFX_CAPS_FORMAT_TEXTURE_FRAMEBUFFER_MSAA_X16;
+    if (samples >= 8)  return BGFX_CAPS_FORMAT_TEXTURE_FRAMEBUFFER_MSAA_X8;
+    if (samples >= 4)  return BGFX_CAPS_FORMAT_TEXTURE_FRAMEBUFFER_MSAA_X4;
+    if (samples >= 2)  return BGFX_CAPS_FORMAT_TEXTURE_FRAMEBUFFER_MSAA_X2;
+    return 0;
+}
+
+// Highest sample count <= requested that both the colour and depth formats of
+// the back buffer support as MSAA render targets.
+uint32_t pickMsaaSamples(uint32_t requested, bgfx::TextureFormat::Enum depthFormat) {
+    const bgfx::Caps* caps = bgfx::getCaps();
+    for (uint32_t samples = 16; samples >= 2; samples >>= 1) {
+        if (samples > requested) {
+            continue;
+        }
+        const uint32_t cap = msaaFramebufferCap(samples);
+        const bool colorOk =
+            (caps->formats[bgfx::TextureFormat::BGRA8] & cap) != 0 ||
+            (caps->formats[bgfx::TextureFormat::RGBA8] & cap) != 0;
+        const bool depthOk = (caps->formats[depthFormat] & cap) != 0;
+        if (colorOk && depthOk) {
+            return samples;
+        }
+    }
+    return 1;
+}
+
 } // namespace
 
 BgfxContext::~BgfxContext() {
@@ -39,7 +117,8 @@ bool BgfxContext::init(
     uint32_t width,
     uint32_t height,
     const std::string& title,
-    bgfx::RendererType::Enum rendererType) {
+    bgfx::RendererType::Enum rendererType,
+    uint32_t msaaSamples) {
 
     glfwSetErrorCallback(glfwErrorCallback);
 
@@ -78,6 +157,7 @@ bool BgfxContext::init(
     init.type = rendererType;
     init.vendorId = BGFX_PCI_ID_NONE;
     init.reset = _resetFlags;
+    init.callback = &gScreenshotCallback;
 
     _swapChain = bgfx::SwapChain{};
     _swapChain.width = _width;
@@ -85,6 +165,10 @@ bool BgfxContext::init(
     // A default-constructed SwapChain has no depth buffer, which silently turns
     // every depth test off. Ask for one explicitly.
     _swapChain.formatDepthStencil = bgfx::TextureFormat::D24S8;
+    // Start at 4x, which every supported backend handles; raised after init
+    // once the device capabilities are known.
+    _msaaSamples = msaaSamples >= 4 ? 4 : msaaSamples;
+    _swapChain.flags = msaaSwapChainFlag(_msaaSamples);
 
 #if defined(_WIN32)
     _swapChain.nwh = glfwGetWin32Window(_window);
@@ -117,6 +201,13 @@ bool BgfxContext::init(
 
     _bgfxInitialized = true;
 
+    const uint32_t bestMsaa = pickMsaaSamples(msaaSamples, _swapChain.formatDepthStencil);
+    if (bestMsaa != _msaaSamples) {
+        _msaaSamples = bestMsaa;
+        _swapChain.flags = msaaSwapChainFlag(_msaaSamples);
+        bgfx::reset(_resetFlags, &_swapChain);
+    }
+
     bgfx::setDebug(BGFX_DEBUG_TEXT);
     bgfx::setViewClear(
         0,
@@ -128,10 +219,11 @@ bool BgfxContext::init(
     bgfx::setViewMode(0, bgfx::ViewMode::Sequential);
 
     std::printf(
-        "Initialized bgfx renderer: %s (%ux%u)\n",
+        "Initialized bgfx renderer: %s (%ux%u, %ux MSAA, max anisotropy)\n",
         bgfx::getRendererName(bgfx::getRendererType()),
         _width,
-        _height);
+        _height,
+        _msaaSamples);
 
     return true;
 }
@@ -171,7 +263,7 @@ void BgfxContext::handleResizeIfNeeded() {
         _swapChain.height = _height;
         bgfx::reset(_resetFlags, &_swapChain);
         bgfx::setViewRect(0, 0, 0, static_cast<uint16_t>(_width), static_cast<uint16_t>(_height));
-    bgfx::setViewMode(0, bgfx::ViewMode::Sequential);
+        bgfx::setViewMode(0, bgfx::ViewMode::Sequential);
     }
 }
 

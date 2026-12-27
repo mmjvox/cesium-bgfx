@@ -32,6 +32,15 @@ export CESIUM_ION_TOKEN=<your token>
 ./build/cesium-bgfx --help
 ```
 
+Quality defaults favour detail over speed: a 1920x1080 window, screen-space
+error 8 (cesium-native and CesiumJS default to 16, and CesiumJS also lowers
+detail toward the horizon), the highest MSAA the GPU supports up to 16x, and
+anisotropic texture filtering. On a slow GPU or connection, try
+`--sse 16 --msaa 4`.
+
+For reproducible comparisons, `--screenshot out.png` saves a frame once the
+view has finished loading and exits; `--heading` and `--pitch` fix the camera.
+
 Shaders are loaded from the build directory, so the binary is not relocatable.
 
 ## Controls

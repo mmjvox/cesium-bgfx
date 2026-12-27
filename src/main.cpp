@@ -28,6 +28,7 @@
 #include <glm/mat3x3.hpp>
 #include <glm/mat4x4.hpp>
 
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -65,6 +66,12 @@ void printUsage(const char* argv0) {
         "  --lon <deg>                 Initial target longitude in degrees (default: -122.4194)\n"
         "  --lat <deg>                 Initial target latitude in degrees  (default: 37.7749)\n"
         "  --dist <meters>             Initial camera distance in meters   (default: 15000)\n"
+        "  --heading <deg>             Initial camera heading, 0 = north (default: 0)\n"
+        "  --pitch <deg>               Initial camera pitch, negative = down (default: -45)\n"
+        "  --screenshot <file.png>     Save a PNG once visible tiles finish loading, then exit\n"
+        "  --screenshot-timeout <sec>  Capture anyway after this long (default: 150)\n"
+        "  --sse <pixels>              Max screen-space error; lower = sharper (default: 8)\n"
+        "  --msaa <1|2|4|8|16>         Max MSAA samples (default: 16, clamped to GPU support)\n"
         "  --renderer <gl|vk|mtl|d3d11> Force bgfx backend renderer\n"
         "  --help                      Show this help message\n",
         argv0);
@@ -121,7 +128,9 @@ ParseResult parseArgs(int argc, char** argv, cesium_bgfx::AppConfig& config) {
             arg == "--url" || arg == "--ion-asset" || arg == "--ion-token" ||
             arg == "--overlay-ion" || arg == "--overlay-tms" || arg == "--sun-az" ||
             arg == "--sun-el" || arg == "--lon" || arg == "--lat" ||
-            arg == "--dist" || arg == "--renderer";
+            arg == "--dist" || arg == "--heading" || arg == "--pitch" ||
+            arg == "--screenshot" || arg == "--screenshot-timeout" || arg == "--sse" || arg == "--msaa" ||
+            arg == "--renderer";
         if (!known) {
             std::fprintf(stderr, "Unknown argument: %s\n", arg.c_str());
             printUsage(argv[0]);
@@ -154,6 +163,21 @@ ParseResult parseArgs(int argc, char** argv, cesium_bgfx::AppConfig& config) {
             ok = parseNumber(value, config.initialLatitudeDeg);
         } else if (arg == "--dist") {
             ok = parseNumber(value, config.initialDistance);
+        } else if (arg == "--heading") {
+            ok = parseNumber(value, config.initialHeadingDeg);
+        } else if (arg == "--pitch") {
+            ok = parseNumber(value, config.initialPitchDeg);
+        } else if (arg == "--screenshot") {
+            config.screenshotPath = value;
+        } else if (arg == "--screenshot-timeout") {
+            ok = parseNumber(value, config.screenshotTimeoutSec) && config.screenshotTimeoutSec > 0.0;
+        } else if (arg == "--sse") {
+            ok = parseNumber(value, config.maximumScreenSpaceError) &&
+                 config.maximumScreenSpaceError > 0.0;
+        } else if (arg == "--msaa") {
+            ok = parseNumber(value, config.msaaSamples) && config.msaaSamples >= 1 &&
+                 config.msaaSamples <= 16 &&
+                 (config.msaaSamples & (config.msaaSamples - 1)) == 0;
         } else {
             ok = parseRenderer(value, config.rendererType);
         }
@@ -262,7 +286,8 @@ int main(int argc, char** argv) {
             config.windowWidth,
             config.windowHeight,
             config.windowTitle,
-            config.rendererType)) {
+            config.rendererType,
+            config.msaaSamples)) {
         return 1;
     }
     if (config.rendererType != bgfx::RendererType::Count &&
@@ -341,6 +366,12 @@ int main(int argc, char** argv) {
 
     Cesium3DTilesSelection::TilesetOptions tilesetOptions{};
     tilesetOptions.maximumScreenSpaceError = config.maximumScreenSpaceError;
+    tilesetOptions.maximumCachedBytes = config.maximumCachedBytes;
+    tilesetOptions.maximumSimultaneousTileLoads = config.maximumSimultaneousTileLoads;
+    tilesetOptions.loadingDescendantLimit = 40;
+    // Siblings outside the view cost bandwidth without adding detail on screen
+    // (CesiumJS does not preload them either).
+    tilesetOptions.preloadSiblings = false;
     tilesetOptions.contentOptions.ktx2TranscodeTargets =
         cesium_bgfx::BgfxPrepareRendererResources::queryKtx2TranscodeTargets();
     tilesetOptions.loadErrorCallback = [](const Cesium3DTilesSelection::TilesetLoadFailureDetails& details) {
@@ -374,6 +405,11 @@ int main(int argc, char** argv) {
     }
 
     // Attach optional Raster Overlay (imagery draping)
+    CesiumRasterOverlays::RasterOverlayOptions overlayOptions{};
+    overlayOptions.maximumScreenSpaceError = config.overlayMaximumScreenSpaceError;
+    overlayOptions.maximumTextureSize = std::min<int32_t>(
+        config.overlayMaximumTextureSize,
+        static_cast<int32_t>(bgfx::getCaps()->limits.maxTextureSize));
     if (tileset) {
         if (config.overlayIonAssetId > 0 && !config.ionAccessToken.empty()) {
             std::printf("Attaching Cesium ion Raster Overlay Asset ID: %lld\n",
@@ -381,14 +417,18 @@ int main(int argc, char** argv) {
             tileset->getOverlays().add(new CesiumRasterOverlays::IonRasterOverlay(
                 "IonOverlay",
                 config.overlayIonAssetId,
-                config.ionAccessToken));
+                config.ionAccessToken,
+                overlayOptions));
         } else if (config.overlayIonAssetId > 0) {
             std::fprintf(stderr, "Warning: --overlay-ion needs --ion-token; overlay ignored.\n");
         } else if (!config.overlayTmsUrl.empty()) {
             std::printf("Attaching TMS Raster Overlay: %s\n", config.overlayTmsUrl.c_str());
             tileset->getOverlays().add(new CesiumRasterOverlays::TileMapServiceRasterOverlay(
                 "TmsOverlay",
-                config.overlayTmsUrl));
+                config.overlayTmsUrl,
+                {},
+                {},
+                overlayOptions));
         }
     }
 
@@ -405,6 +445,20 @@ int main(int argc, char** argv) {
 
     const bool homogeneousDepth = bgfx::getCaps()->homogeneousDepth;
     auto lastFrameTime = std::chrono::steady_clock::now();
+
+    // Screenshot mode: no HUD; capture after the view has been fully loaded for
+    // a run of consecutive frames, then exit two frames later (bgfx delivers
+    // the capture asynchronously).
+    const bool screenshotMode = !config.screenshotPath.empty();
+    if (screenshotMode) {
+        bgfx::setDebug(BGFX_DEBUG_NONE);
+    }
+    uint32_t settledFrames = 0;
+    int32_t framesUntilExit = -1;
+    const auto screenshotStart = std::chrono::steady_clock::now();
+    double nextProgressLog = 5.0;
+    uint64_t framesSinceLog = 0;
+    const double kScreenshotTimeoutSec = config.screenshotTimeoutSec;
     bool loggedRootTile = false;
 
     cesium_bgfx::PickResult lastPick;
@@ -677,6 +731,38 @@ int main(int argc, char** argv) {
             const bgfx::Stats* stats = bgfx::getStats();
             const uint16_t lastRow = stats->textHeight > 0 ? stats->textHeight - 1 : 0;
             bgfx::dbgTextPrintf(0, lastRow, 0x0f, "%s", credits.c_str());
+        }
+
+        if (screenshotMode && tileset) {
+            if (framesUntilExit < 0) {
+                const float progress = tileset->computeLoadProgress();
+                const double elapsed =
+                    std::chrono::duration<double>(now - screenshotStart).count();
+                ++framesSinceLog;
+                if (elapsed >= nextProgressLog) {
+                    std::printf(
+                        "Loading: %.1f%% after %.0f s (%.1f fps, %zu tiles drawn)\n",
+                        progress,
+                        elapsed,
+                        static_cast<double>(framesSinceLog) / 5.0,
+                        lastRenderedTiles.size());
+                    std::fflush(stdout);
+                    framesSinceLog = 0;
+                    nextProgressLog += 5.0;
+                }
+                const bool settled = progress >= 100.0f && !lastRenderedTiles.empty();
+                settledFrames = settled ? settledFrames + 1 : 0;
+                const bool timedOut = elapsed >= kScreenshotTimeoutSec;
+                if (timedOut) {
+                    std::fprintf(stderr, "Screenshot: load did not settle in %.0f s; capturing anyway.\n", elapsed);
+                }
+                if (settledFrames >= 60 || timedOut) {
+                    bgfx::requestScreenShot(BGFX_INVALID_HANDLE, config.screenshotPath.c_str());
+                    framesUntilExit = 3;
+                }
+            } else if (framesUntilExit-- == 0) {
+                gQuitRequested = 1;
+            }
         }
 
         bgfx::frame();

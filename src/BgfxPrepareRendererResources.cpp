@@ -72,9 +72,14 @@ inline uint32_t packAbgr(float r, float g, float b, float a) {
     return (toByte(a) << 24u) | (toByte(b) << 16u) | (toByte(g) << 8u) | toByte(r);
 }
 
+// Trilinear + anisotropic filtering keeps oblique ground textures sharp at
+// grazing angles. Point filtering requested by the glTF sampler is kept.
+constexpr uint64_t kAnisotropicFlags =
+    BGFX_SAMPLER_MIN_ANISOTROPIC | BGFX_SAMPLER_MAG_ANISOTROPIC;
+
 uint64_t gltfSamplerToBgfxFlags(const CesiumGltf::Sampler* sampler) {
     if (!sampler) {
-        return 0;
+        return kAnisotropicFlags;
     }
 
     uint64_t flags = 0;
@@ -108,6 +113,9 @@ uint64_t gltfSamplerToBgfxFlags(const CesiumGltf::Sampler* sampler) {
          *sampler->minFilter == CesiumGltf::Sampler::MinFilter::NEAREST_MIPMAP_NEAREST ||
          *sampler->minFilter == CesiumGltf::Sampler::MinFilter::NEAREST_MIPMAP_LINEAR)) {
         flags |= BGFX_SAMPLER_MIN_POINT;
+    }
+    if ((flags & (BGFX_SAMPLER_MIN_POINT | BGFX_SAMPLER_MAG_POINT)) == 0) {
+        flags |= kAnisotropicFlags;
     }
 
     return flags;
@@ -471,13 +479,20 @@ void computeSmoothNormals(PreparedPrimitiveData& prim) {
     }
 }
 
-bgfx::TextureHandle createTexture2DHelper(const PreparedTextureData& texData) {
+// Hands the pixel buffer to bgfx without copying it; bgfx frees it after the
+// upload. texData.data is left empty.
+bgfx::TextureHandle createTexture2DHelper(PreparedTextureData& texData) {
     if (texData.width == 0 || texData.height == 0 || texData.data.empty()) {
         return BGFX_INVALID_HANDLE;
     }
-    const bgfx::Memory* mem = bgfx::copy(
-        texData.data.data(),
-        static_cast<uint32_t>(texData.data.size()));
+    auto* pPixels = new std::vector<uint8_t>(std::move(texData.data));
+    const bgfx::Memory* mem = bgfx::makeRef(
+        pPixels->data(),
+        static_cast<uint32_t>(pPixels->size()),
+        [](void* /*ptr*/, void* userData) {
+            delete static_cast<std::vector<uint8_t>*>(userData);
+        },
+        pPixels);
     return bgfx::createTexture2D(
         texData.width,
         texData.height,
@@ -578,6 +593,8 @@ BgfxPrepareRendererResources::prepareInLoadThread(
 
     auto pPrepared = std::make_unique<PreparedTileLoadData>();
     std::unordered_map<int32_t, int32_t> gltfTextureToPreparedIdx;
+    // glTF image index -> bytes of the GPU texture prepared from it.
+    std::unordered_map<int32_t, int64_t> preparedImageBytes;
 
     auto getOrPrepareTexture = [&](int32_t gltfTextureIdx) -> int32_t {
         if (gltfTextureIdx < 0) {
@@ -611,6 +628,8 @@ BgfxPrepareRendererResources::prepareInLoadThread(
         const CesiumGltf::Sampler* pSampler =
             CesiumGltf::Model::getSafe(&model.samplers, pTexture->sampler);
         texData.samplerFlags = gltfSamplerToBgfxFlags(pSampler);
+
+        preparedImageBytes[pTexture->source] += static_cast<int64_t>(texData.data.size());
 
         const int32_t outIdx = static_cast<int32_t>(pPrepared->textures.size());
         pPrepared->textures.push_back(std::move(texData));
@@ -863,6 +882,29 @@ BgfxPrepareRendererResources::prepareInLoadThread(
 
     void* pResult = pPrepared->primitives.empty() ? nullptr : pPrepared.release();
 
+    // The GPU now gets its own copy of every prepared image, so the decoded
+    // pixels need not stay resident. Report the GPU size instead, so the tile
+    // cache budget still reflects real memory use. Only images embedded in this
+    // tile are released: an image loaded from an external URI may be shared
+    // with other tiles through cesium-native's asset depot.
+    if (pResult) {
+        for (const auto& [imageIdx, gpuBytes] : preparedImageBytes) {
+            CesiumGltf::Image* pImage = CesiumGltf::Model::getSafe(&pModel->images, imageIdx);
+            if (!pImage || !pImage->pAsset) {
+                continue;
+            }
+            const bool embedded =
+                !pImage->uri || pImage->uri->rfind("data:", 0) == 0;
+            if (!embedded) {
+                continue;
+            }
+            pImage->pAsset->sizeBytes = gpuBytes;
+            pImage->pAsset->pixelData.clear();
+            pImage->pAsset->pixelData.shrink_to_fit();
+            pImage->pAsset->mipPositions.clear();
+        }
+    }
+
     return asyncSystem.createResolvedFuture(
         Cesium3DTilesSelection::TileLoadResultAndRenderResources{
             std::move(tileLoadResult),
@@ -884,7 +926,7 @@ void* BgfxPrepareRendererResources::prepareInMainThread(
     pGpuResources->textures.reserve(pLoadData->textures.size());
     pGpuResources->primitives.reserve(pLoadData->primitives.size());
 
-    for (const PreparedTextureData& texData : pLoadData->textures) {
+    for (PreparedTextureData& texData : pLoadData->textures) {
         pGpuResources->textures.push_back(createTexture2DHelper(texData));
     }
 
@@ -1041,7 +1083,8 @@ void* BgfxPrepareRendererResources::prepareRasterInLoadThread(
     if (!prepareImageAsset(image, *pPrepared)) {
         return nullptr;
     }
-    pPrepared->samplerFlags = BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP;
+    pPrepared->samplerFlags =
+        BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP | kAnisotropicFlags;
     return pPrepared.release();
 }
 

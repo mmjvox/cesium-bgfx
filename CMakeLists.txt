@@ -62,6 +62,15 @@ set(BGFX_INSTALL OFF CACHE BOOL "" FORCE)
 
 add_subdirectory(external/bgfx.cmake)
 
+# Each streamed tile primitive owns a vertex buffer, an index buffer and up to
+# a few textures. bgfx's default of 4096 handles each runs out at fine LOD with
+# a large tile cache, and tiles would silently drop out. Handles are 16-bit.
+target_compile_definitions(bgfx PRIVATE
+    BGFX_CONFIG_MAX_VERTEX_BUFFERS=32768
+    BGFX_CONFIG_MAX_INDEX_BUFFERS=32768
+    BGFX_CONFIG_MAX_TEXTURES=32768
+)
+
 # ------------------------------------------------------------------------------
 # 4. Shader Compilation (using bgfx's shaderc)
 # ------------------------------------------------------------------------------

@@ -9,8 +9,12 @@ namespace cesium_bgfx {
 
 struct AppConfig {
     // Window settings
-    uint32_t windowWidth  = 1280;
-    uint32_t windowHeight = 720;
+    uint32_t windowWidth  = 1920;
+    uint32_t windowHeight = 1080;
+
+    // Back-buffer MSAA samples requested (1, 2, 4, 8, 16). The highest count
+    // the GPU supports at or below this value is used.
+    uint32_t msaaSamples = 16;
     std::string windowTitle = "cesium-bgfx — Phase 2";
 
     // Renderer backend (bgfx::RendererType::Count = auto-select)
@@ -44,8 +48,23 @@ struct AppConfig {
     double initialHeadingDeg   = 0.0;
     double initialPitchDeg     = -45.0;     // Looking down 45 degrees
 
-    // Tileset streaming options
-    double maximumScreenSpaceError = 16.0;
+    // If set, write a PNG of the frame once all visible tiles have loaded,
+    // then exit. Used for reproducible quality comparisons.
+    std::string screenshotPath{};
+    double screenshotTimeoutSec = 150.0;
+
+    // Tileset streaming options. Lower screen-space error = finer LOD.
+    // cesium-native and CesiumJS default to 16 (CesiumJS also coarsens toward
+    // the horizon). At 1080p, 8 is where Google's tiles stop getting visibly
+    // sharper: 4 loads about twice the data for no visible gain.
+    double maximumScreenSpaceError = 8.0;
+    int64_t maximumCachedBytes = 1024LL * 1024 * 1024;
+    uint32_t maximumSimultaneousTileLoads = 32;
+
+    // Raster overlay detail: screen-space error per imagery texel and the
+    // largest overlay texture (clamped to the GPU limit).
+    double overlayMaximumScreenSpaceError = 1.0;
+    int32_t overlayMaximumTextureSize = 4096;
     uint32_t workerThreads = 0; // 0 = auto (std::thread::hardware_concurrency)
 };
 
