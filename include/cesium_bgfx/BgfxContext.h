@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cesium_bgfx/AppConfig.h>
 #include <cesium_bgfx/Export.h>
 #include <bgfx/bgfx.h>
 
@@ -19,12 +20,9 @@ public:
     BgfxContext(const BgfxContext&) = delete;
     BgfxContext& operator=(const BgfxContext&) = delete;
 
-    bool init(
-        uint32_t width,
-        uint32_t height,
-        const std::string& title,
-        bgfx::RendererType::Enum rendererType = bgfx::RendererType::Count,
-        uint32_t msaaSamples = 16);
+    // Creates the window and initializes bgfx from the display, quality and
+    // hardware sections of the config.
+    bool init(const AppConfig& config);
 
     void shutdown();
 
@@ -59,7 +57,7 @@ private:
     uint32_t _height = 0;
     // Device-global flags only. Per-surface flags such as MSAA live on
     // _swapChain.flags: bgfx::reset ignores them in its flags argument.
-    uint32_t _resetFlags = BGFX_RESET_VSYNC | BGFX_RESET_MAXANISOTROPY;
+    uint32_t _resetFlags = 0;
     uint32_t _msaaSamples = 1;
     bgfx::SwapChain _swapChain{};
     bool _bgfxInitialized = false;

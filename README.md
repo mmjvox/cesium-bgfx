@@ -41,10 +41,25 @@ target_link_libraries(my_app PRIVATE cesium_bgfx::static)   # or cesium_bgfx::sh
 
 int main() {
     cesium_bgfx::AppConfig config;
-    config.tilesetUrl = "file:///path/to/tileset.json";   // or ionAccessToken / ionAssetId
+    config.source.tilesetUrl = "file:///path/to/tileset.json";   // or ionAccessToken / ionAssetId
+    config.applyQualityPreset(cesium_bgfx::QualityPreset::Medium);
+    config.hardware.diskCache.enabled = true;
+    config.display.width = 1280;
+    config.display.height = 720;
     return cesium_bgfx::GlobeViewer(config).run();
 }
 ```
+
+`AppConfig` groups the settings by purpose:
+
+| Section | Controls |
+| --- | --- |
+| `quality` | preset (`Low`/`Medium`/`High`/`Ultra`), screen-space error, MSAA, anisotropic filtering, overlay detail |
+| `hardware` | worker threads, concurrent tile requests, tile cache RAM budget, persistent disk cache, graphics backend, GPU by PCI vendor/device id |
+| `display` | window title and size, fullscreen (size 0x0 = native resolution), monitor, resizable, vsync, FPS cap |
+| `source` | tileset URL or Cesium ion asset and token, raster overlay |
+| `lighting`, `camera` | sun, fog, ambient; initial camera target and view |
+| `screenshot` | capture a PNG once loaded, then exit |
 
 `GlobeViewer` owns the window, bgfx, streaming, camera, sky and HUD. To drive
 your own loop, call `initialize()`, then `renderFrame()` until it returns
@@ -72,7 +87,8 @@ library end to end. It needs a window and a GPU, so `ctest` does not run it.
 export CESIUM_ION_TOKEN=<your token>
 ./build/cesium-bgfx-viewer                                    # Google Photorealistic 3D Tiles
 ./build/cesium-bgfx-viewer --url file:///path/to/tileset.json # any 3D Tileset, no token
-./build/cesium-bgfx-viewer --help
+./build/cesium-bgfx-viewer --help                             # every option, by section
+./build/cesium-bgfx-viewer --quality medium --disk-cache --fullscreen
 ```
 
 Quality defaults favour detail over speed: a 1920x1080 window, screen-space

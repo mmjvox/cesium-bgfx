@@ -115,12 +115,19 @@ BgfxContext::~BgfxContext() {
     shutdown();
 }
 
-bool BgfxContext::init(
-    uint32_t width,
-    uint32_t height,
-    const std::string& title,
-    bgfx::RendererType::Enum rendererType,
-    uint32_t msaaSamples) {
+bool BgfxContext::init(const AppConfig& config) {
+    const DisplaySettings& display = config.display;
+    const uint32_t msaaSamples = config.quality.msaaSamples;
+    uint32_t width = display.width;
+    uint32_t height = display.height;
+
+    _resetFlags = 0;
+    if (display.vsync) {
+        _resetFlags |= BGFX_RESET_VSYNC;
+    }
+    if (config.quality.anisotropicFiltering) {
+        _resetFlags |= BGFX_RESET_MAXANISOTROPY;
+    }
 
     glfwSetErrorCallback(glfwErrorCallback);
 
@@ -131,13 +138,43 @@ bool BgfxContext::init(
 
     // bgfx manages its own graphics context (OpenGL / Vulkan / Metal / D3D11).
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-    glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
+    glfwWindowHint(GLFW_RESIZABLE, display.resizable ? GLFW_TRUE : GLFW_FALSE);
+
+    GLFWmonitor* monitor = nullptr;
+    if (display.fullscreen) {
+        int count = 0;
+        GLFWmonitor** monitors = glfwGetMonitors(&count);
+        if (display.monitorIndex >= 0 && display.monitorIndex < count) {
+            monitor = monitors[display.monitorIndex];
+        } else {
+            if (display.monitorIndex >= 0) {
+                std::fprintf(stderr, "Monitor %d not found; using the primary monitor.\n", display.monitorIndex);
+            }
+            monitor = glfwGetPrimaryMonitor();
+        }
+        if (monitor) {
+            const GLFWvidmode* mode = glfwGetVideoMode(monitor);
+            if (mode && (width == 0 || height == 0)) {
+                width = static_cast<uint32_t>(mode->width);
+                height = static_cast<uint32_t>(mode->height);
+            }
+            if (mode) {
+                glfwWindowHint(GLFW_REFRESH_RATE, mode->refreshRate);
+            }
+        } else {
+            std::fprintf(stderr, "No monitor available for fullscreen; using a window.\n");
+        }
+    }
+    if (width == 0 || height == 0) {
+        width = 1920;
+        height = 1080;
+    }
 
     _window = glfwCreateWindow(
         static_cast<int>(width),
         static_cast<int>(height),
-        title.c_str(),
-        nullptr,
+        display.title.c_str(),
+        monitor,
         nullptr);
     if (!_window) {
         std::fprintf(stderr, "Failed to create GLFW window.\n");
@@ -156,8 +193,9 @@ bool BgfxContext::init(
     bgfx::renderFrame();
 
     bgfx::Init init{};
-    init.type = rendererType;
-    init.vendorId = BGFX_PCI_ID_NONE;
+    init.type = config.hardware.rendererType;
+    init.vendorId = config.hardware.gpuVendorId != 0 ? config.hardware.gpuVendorId : BGFX_PCI_ID_NONE;
+    init.deviceId = config.hardware.gpuDeviceId;
     init.reset = _resetFlags;
     init.callback = &gScreenshotCallback;
 
