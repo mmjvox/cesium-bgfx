@@ -1,7 +1,8 @@
 #pragma once
 
-#include "BgfxContext.h"
-#include "GlobeCamera.h"
+#include <cesium_bgfx/Export.h>
+#include <cesium_bgfx/BgfxContext.h>
+#include <cesium_bgfx/GlobeCamera.h>
 
 #include <bgfx/bgfx.h>
 #include <glm/vec3.hpp>
@@ -10,7 +11,7 @@
 
 namespace cesium_bgfx {
 
-class SkyRenderer {
+class CESIUM_BGFX_API SkyRenderer {
 public:
     SkyRenderer() = default;
     ~SkyRenderer();

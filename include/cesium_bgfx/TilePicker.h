@@ -1,6 +1,7 @@
 #pragma once
 
-#include "GlobeCamera.h"
+#include <cesium_bgfx/Export.h>
+#include <cesium_bgfx/GlobeCamera.h>
 
 #include <Cesium3DTilesSelection/Tile.h>
 
@@ -26,7 +27,7 @@ struct PickResult {
     std::vector<std::pair<std::string, std::string>> metadata;
 };
 
-class TilePicker {
+class CESIUM_BGFX_API TilePicker {
 public:
     static PickResult pick(
         const GlobeCamera& camera,

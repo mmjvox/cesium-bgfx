@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cesium_bgfx/Export.h>
 #include <Cesium3DTilesSelection/ViewState.h>
 #include <CesiumGeospatial/Ellipsoid.h>
 
@@ -12,7 +13,7 @@ namespace cesium_bgfx {
 
 // Double-precision WGS84 globe camera with smooth orbit, pan, and exponential zoom.
 // Produces Relative-to-Eye (RTE) view matrices and altitude-adaptive near/far planes.
-class GlobeCamera {
+class CESIUM_BGFX_API GlobeCamera {
 public:
     GlobeCamera();
 

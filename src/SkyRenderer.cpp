@@ -1,4 +1,4 @@
-#include "SkyRenderer.h"
+#include <cesium_bgfx/SkyRenderer.h>
 
 #include <glm/gtc/type_ptr.hpp>
 #include <glm/vec4.hpp>

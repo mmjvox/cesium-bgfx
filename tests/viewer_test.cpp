@@ -1,10 +1,10 @@
-#include "AppConfig.h"
-#include "BgfxContext.h"
-#include "BgfxPrepareRendererResources.h"
-#include "GlobeCamera.h"
-#include "SkyRenderer.h"
-#include "ThreadPoolTaskProcessor.h"
-#include "TilePicker.h"
+#include <cesium_bgfx/AppConfig.h>
+#include <cesium_bgfx/BgfxContext.h>
+#include <cesium_bgfx/BgfxPrepareRendererResources.h>
+#include <cesium_bgfx/GlobeCamera.h>
+#include <cesium_bgfx/SkyRenderer.h>
+#include <cesium_bgfx/ThreadPoolTaskProcessor.h>
+#include <cesium_bgfx/TilePicker.h>
 
 #include <Cesium3DTilesSelection/Tile.h>
 #include <Cesium3DTilesSelection/Tileset.h>

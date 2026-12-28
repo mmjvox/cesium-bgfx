@@ -1,4 +1,4 @@
-#include "GlobeCamera.h"
+#include <cesium_bgfx/GlobeCamera.h>
 
 #include <CesiumGeospatial/Cartographic.h>
 #include <CesiumGeospatial/GlobeTransforms.h>

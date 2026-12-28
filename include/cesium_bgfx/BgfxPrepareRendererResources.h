@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cesium_bgfx/Export.h>
 #include <Cesium3DTilesSelection/IPrepareRendererResources.h>
 #include <CesiumImage/Ktx2TranscodeTargets.h>
 
@@ -15,7 +16,7 @@
 
 namespace cesium_bgfx {
 
-struct TileVertex {
+struct CESIUM_BGFX_API TileVertex {
     float x, y, z;
     float nx, ny, nz;
     float tx, ty, tz, tw;
@@ -79,7 +80,7 @@ struct BgfxRasterOverlayResource {
     bgfx::TextureHandle texture = BGFX_INVALID_HANDLE;
 };
 
-class BgfxPrepareRendererResources final
+class CESIUM_BGFX_API BgfxPrepareRendererResources final
     : public Cesium3DTilesSelection::IPrepareRendererResources {
 public:
     BgfxPrepareRendererResources();

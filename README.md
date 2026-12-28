@@ -1,6 +1,6 @@
 # cesium-bgfx
 
-A small 3D globe viewer that streams [3D Tiles](https://github.com/CesiumGS/3d-tiles)
+A C++ library (static and shared) for rendering 3D globes that streams [3D Tiles](https://github.com/CesiumGS/3d-tiles)
 with [cesium-native](https://github.com/CesiumGS/cesium-native) and renders them
 with [bgfx](https://github.com/bkaradzic/bgfx).
 
@@ -23,13 +23,40 @@ cmake --build build
 ctest --test-dir build
 ```
 
-## Run
+This produces `libcesium_bgfx.a` (static) and `libcesium_bgfx.so` (shared) in
+the build directory. Use `-DCESIUM_BGFX_BUILD_STATIC=OFF` or
+`-DCESIUM_BGFX_BUILD_SHARED=OFF` to build only one.
+
+## Using the library
+
+Add the repository with `add_subdirectory` (or `FetchContent`) and link a target:
+
+```cmake
+add_subdirectory(cesium-bgfx)
+target_link_libraries(my_app PRIVATE cesium_bgfx::static)   # or cesium_bgfx::shared
+```
+
+`cesium_bgfx::cesium_bgfx` picks the static library unless `BUILD_SHARED_LIBS`
+is ON. Public headers live in `include/cesium_bgfx/`
+(`#include <cesium_bgfx/BgfxContext.h>`).
+
+- Each library embeds its own copy of bgfx. An application that calls bgfx
+  directly (as the viewer does) should link the static library, so there is one
+  bgfx instance.
+- Compiled shaders are found via `BgfxContext::setShaderDirectory()`; it
+  defaults to the build directory, so call it when shipping the shaders
+  elsewhere.
+
+## Run the test viewer
+
+The viewer (`tests/viewer_test.cpp`) is an interactive program that exercises the
+library end to end. It needs a window and a GPU, so `ctest` does not run it.
 
 ```sh
 export CESIUM_ION_TOKEN=<your token>
-./build/cesium-bgfx                                    # Google Photorealistic 3D Tiles
-./build/cesium-bgfx --url file:///path/to/tileset.json # any 3D Tileset, no token
-./build/cesium-bgfx --help
+./build/cesium-bgfx-viewer                                    # Google Photorealistic 3D Tiles
+./build/cesium-bgfx-viewer --url file:///path/to/tileset.json # any 3D Tileset, no token
+./build/cesium-bgfx-viewer --help
 ```
 
 Quality defaults favour detail over speed: a 1920x1080 window, screen-space

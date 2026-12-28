@@ -1,4 +1,4 @@
-#include "ThreadPoolTaskProcessor.h"
+#include <cesium_bgfx/ThreadPoolTaskProcessor.h>
 
 #include <algorithm>
 

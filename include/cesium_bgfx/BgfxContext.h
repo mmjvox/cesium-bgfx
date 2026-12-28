@@ -1,17 +1,19 @@
 #pragma once
 
+#include <cesium_bgfx/Export.h>
 #include <bgfx/bgfx.h>
 
 #include <cstdint>
 #include <string>
+#include <utility>
 
 struct GLFWwindow;
 
 namespace cesium_bgfx {
 
-class BgfxContext {
+class CESIUM_BGFX_API BgfxContext {
 public:
-    BgfxContext() = default;
+    BgfxContext();
     ~BgfxContext();
 
     BgfxContext(const BgfxContext&) = delete;
@@ -35,7 +37,13 @@ public:
     // Effective MSAA sample count of the back buffer (1 = off).
     uint32_t getMsaaSamples() const noexcept { return _msaaSamples; }
 
-    // Loads compiled vertex & fragment shader pair from CESIUM_BGFX_SHADER_DIR
+    // Directory holding the compiled shaders (one subdirectory per backend:
+    // glsl, spirv, dx11, metal). Defaults to the directory the library was
+    // built with; call before loadProgram() to relocate the shaders.
+    void setShaderDirectory(std::string directory) { _shaderDirectory = std::move(directory); }
+    const std::string& getShaderDirectory() const noexcept { return _shaderDirectory; }
+
+    // Loads compiled vertex & fragment shader pair from the shader directory
     // matching the active bgfx renderer backend.
     bgfx::ProgramHandle loadProgram(
         const std::string& vsName,
@@ -45,6 +53,7 @@ private:
     bgfx::ShaderHandle loadShader(const std::string& filePath) const;
     std::string getShaderSubdir() const;
 
+    std::string _shaderDirectory;
     GLFWwindow* _window = nullptr;
     uint32_t _width = 0;
     uint32_t _height = 0;

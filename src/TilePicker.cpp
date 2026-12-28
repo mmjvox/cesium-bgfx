@@ -1,5 +1,5 @@
-#include "TilePicker.h"
-#include "BgfxPrepareRendererResources.h"
+#include <cesium_bgfx/TilePicker.h>
+#include <cesium_bgfx/BgfxPrepareRendererResources.h>
 
 #include <CesiumGeometry/IntersectionTests.h>
 #include <CesiumGeometry/Ray.h>

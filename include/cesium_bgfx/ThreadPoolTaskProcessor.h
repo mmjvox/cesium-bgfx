@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cesium_bgfx/Export.h>
 #include <CesiumAsync/ITaskProcessor.h>
 
 #include <condition_variable>
@@ -12,7 +13,7 @@
 
 namespace cesium_bgfx {
 
-class ThreadPoolTaskProcessor final : public CesiumAsync::ITaskProcessor {
+class CESIUM_BGFX_API ThreadPoolTaskProcessor final : public CesiumAsync::ITaskProcessor {
 public:
     explicit ThreadPoolTaskProcessor(uint32_t numThreads = 0);
     ~ThreadPoolTaskProcessor() override;

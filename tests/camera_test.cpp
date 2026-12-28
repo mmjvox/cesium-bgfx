@@ -1,4 +1,4 @@
-#include "GlobeCamera.h"
+#include <cesium_bgfx/GlobeCamera.h>
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>

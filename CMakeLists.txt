@@ -6,7 +6,7 @@ set(CESIUM_ENABLE_CLANG_TIDY OFF CACHE BOOL "" FORCE)
 set(CESIUM_INSTALL_STATIC_LIBS OFF CACHE BOOL "" FORCE)
 set(CESIUM_INSTALL_HEADERS OFF CACHE BOOL "" FORCE)
 
-project(cesium-bgfx
+project(cesium_bgfx
     VERSION 0.1.0
     LANGUAGES C CXX
 )
@@ -14,6 +14,10 @@ project(cesium-bgfx
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Everything is linked into a shared library as well as a static one, so all
+# static dependencies (cesium-native, bgfx, ...) must be position independent.
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 include(FetchContent)
 
@@ -144,71 +148,136 @@ endif()
 add_custom_target(compile_shaders ALL DEPENDS ${ALL_SHADER_OUTPUTS})
 
 # ------------------------------------------------------------------------------
-# 5. Main Executable
+# 5. Library (static and shared)
 # ------------------------------------------------------------------------------
-add_executable(cesium-bgfx
-    src/main.cpp
-    src/AppConfig.h
-    src/BgfxContext.h
+option(CESIUM_BGFX_BUILD_STATIC "Build the cesium_bgfx static library" ON)
+option(CESIUM_BGFX_BUILD_SHARED "Build the cesium_bgfx shared library" ON)
+
+set(CESIUM_BGFX_SOURCES
     src/BgfxContext.cpp
-    src/ThreadPoolTaskProcessor.h
-    src/ThreadPoolTaskProcessor.cpp
-    src/BgfxPrepareRendererResources.h
     src/BgfxPrepareRendererResources.cpp
-    src/GlobeCamera.h
     src/GlobeCamera.cpp
-    src/SkyRenderer.h
     src/SkyRenderer.cpp
-    src/TilePicker.h
+    src/ThreadPoolTaskProcessor.cpp
     src/TilePicker.cpp
 )
 
-add_dependencies(cesium-bgfx compile_shaders)
-
-target_compile_definitions(cesium-bgfx PRIVATE
-    CESIUM_BGFX_SHADER_DIR="${SHADER_OUT_DIR}"
-)
-
-target_link_libraries(cesium-bgfx PRIVATE
+set(CESIUM_BGFX_PUBLIC_LIBS
     Cesium3DTilesSelection
     CesiumAsync
-    CesiumCurl
     CesiumGeospatial
     CesiumGeometry
     CesiumGltf
     CesiumGltfContent
-    CesiumImage
     CesiumRasterOverlays
     CesiumUtility
     bgfx
     bx
+)
+set(CESIUM_BGFX_PRIVATE_LIBS
+    CesiumCurl
+    CesiumImage
     bimg
     glfw
 )
 
-if(UNIX AND NOT APPLE)
-    find_package(X11 REQUIRED)
-    target_link_libraries(cesium-bgfx PRIVATE ${X11_LIBRARIES} pthread dl)
+function(cesium_bgfx_configure_library TARGET)
+    target_sources(${TARGET} PRIVATE ${CESIUM_BGFX_SOURCES})
+    target_include_directories(${TARGET} PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    )
+    target_compile_definitions(${TARGET} PRIVATE
+        CESIUM_BGFX_DEFAULT_SHADER_DIR="${SHADER_OUT_DIR}"
+    )
+    target_link_libraries(${TARGET}
+        PUBLIC ${CESIUM_BGFX_PUBLIC_LIBS}
+        PRIVATE ${CESIUM_BGFX_PRIVATE_LIBS}
+    )
+    if(UNIX AND NOT APPLE)
+        find_package(X11 REQUIRED)
+        target_link_libraries(${TARGET} PRIVATE ${X11_LIBRARIES} pthread dl)
+    endif()
+    add_dependencies(${TARGET} compile_shaders)
+    # Only symbols marked CESIUM_BGFX_API are exported from our own code.
+    set_target_properties(${TARGET} PROPERTIES
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(${TARGET} PRIVATE -Wall -Wextra)
+    elseif(MSVC)
+        target_compile_options(${TARGET} PRIVATE /W4)
+    endif()
+endfunction()
+
+if(NOT CESIUM_BGFX_BUILD_STATIC AND NOT CESIUM_BGFX_BUILD_SHARED)
+    message(FATAL_ERROR "Enable at least one of CESIUM_BGFX_BUILD_STATIC / CESIUM_BGFX_BUILD_SHARED")
 endif()
 
-if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    target_compile_options(cesium-bgfx PRIVATE -Wall -Wextra)
-elseif(MSVC)
-    target_compile_options(cesium-bgfx PRIVATE /W4)
+if(CESIUM_BGFX_BUILD_STATIC)
+    add_library(cesium_bgfx_static STATIC)
+    cesium_bgfx_configure_library(cesium_bgfx_static)
+    target_compile_definitions(cesium_bgfx_static PUBLIC CESIUM_BGFX_STATIC_DEFINE)
+    set_target_properties(cesium_bgfx_static PROPERTIES OUTPUT_NAME cesium_bgfx)
+    add_library(cesium_bgfx::static ALIAS cesium_bgfx_static)
+endif()
+
+if(CESIUM_BGFX_BUILD_SHARED)
+    add_library(cesium_bgfx_shared SHARED)
+    cesium_bgfx_configure_library(cesium_bgfx_shared)
+    # Gives the DLL/.so the export macro's cesium_bgfx_EXPORTS define.
+    target_compile_definitions(cesium_bgfx_shared PRIVATE cesium_bgfx_EXPORTS)
+    set_target_properties(cesium_bgfx_shared PROPERTIES
+        OUTPUT_NAME cesium_bgfx
+        VERSION ${PROJECT_VERSION}
+        SOVERSION ${PROJECT_VERSION_MAJOR}
+    )
+    add_library(cesium_bgfx::shared ALIAS cesium_bgfx_shared)
+endif()
+
+# cesium_bgfx::cesium_bgfx: what applications should link. Prefers the shared
+# library when BUILD_SHARED_LIBS is ON, otherwise the static one.
+if(CESIUM_BGFX_BUILD_STATIC AND (NOT CESIUM_BGFX_BUILD_SHARED OR NOT BUILD_SHARED_LIBS))
+    add_library(cesium_bgfx::cesium_bgfx ALIAS cesium_bgfx_static)
+    set(CESIUM_BGFX_DEFAULT_TARGET cesium_bgfx_static)
+else()
+    add_library(cesium_bgfx::cesium_bgfx ALIAS cesium_bgfx_shared)
+    set(CESIUM_BGFX_DEFAULT_TARGET cesium_bgfx_shared)
 endif()
 
 # ------------------------------------------------------------------------------
-# 6. Tests (no window or GPU needed)
+# 6. Tests
 # ------------------------------------------------------------------------------
-option(CESIUM_BGFX_BUILD_TESTS "Build cesium-bgfx unit tests" ON)
+option(CESIUM_BGFX_BUILD_TESTS "Build cesium-bgfx tests" ON)
 if(CESIUM_BGFX_BUILD_TESTS)
     enable_testing()
-    add_executable(camera-test tests/camera_test.cpp src/GlobeCamera.cpp)
-    target_include_directories(camera-test PRIVATE src)
-    target_link_libraries(camera-test PRIVATE
-        Cesium3DTilesSelection
-        CesiumGeospatial
+
+    # Tests link the static library: bgfx is embedded in each cesium_bgfx
+    # library, so an executable that also calls bgfx directly must share the
+    # copy it gets from the static library.
+    if(CESIUM_BGFX_BUILD_STATIC)
+        set(CESIUM_BGFX_TEST_TARGET cesium_bgfx_static)
+    else()
+        set(CESIUM_BGFX_TEST_TARGET ${CESIUM_BGFX_DEFAULT_TARGET})
+    endif()
+
+    # Unit test (no window or GPU needed).
+    add_executable(camera-test tests/camera_test.cpp)
+    target_link_libraries(camera-test PRIVATE ${CESIUM_BGFX_TEST_TARGET} glfw)
+    add_test(NAME camera COMMAND camera-test)
+
+    # Interactive viewer used to exercise the library end to end. It needs a
+    # window, a GPU and (by default) network access, so it is not run by ctest.
+    add_executable(cesium-bgfx-viewer tests/viewer_test.cpp)
+    target_link_libraries(cesium-bgfx-viewer PRIVATE
+        ${CESIUM_BGFX_TEST_TARGET}
+        CesiumCurl
+        CesiumImage
         glfw
     )
-    add_test(NAME camera COMMAND camera-test)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(cesium-bgfx-viewer PRIVATE -Wall -Wextra)
+    elseif(MSVC)
+        target_compile_options(cesium-bgfx-viewer PRIVATE /W4)
+    endif()
 endif()

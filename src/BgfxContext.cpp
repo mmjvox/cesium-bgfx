@@ -1,4 +1,4 @@
-#include "BgfxContext.h"
+#include <cesium_bgfx/BgfxContext.h>
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -108,6 +108,8 @@ uint32_t pickMsaaSamples(uint32_t requested, bgfx::TextureFormat::Enum depthForm
 }
 
 } // namespace
+
+BgfxContext::BgfxContext() : _shaderDirectory(CESIUM_BGFX_DEFAULT_SHADER_DIR) {}
 
 BgfxContext::~BgfxContext() {
     shutdown();
@@ -315,7 +317,7 @@ bgfx::ProgramHandle BgfxContext::loadProgram(
     const std::string& vsName,
     const std::string& fsName) const {
 
-    const std::string baseDir = std::string(CESIUM_BGFX_SHADER_DIR) + "/" + getShaderSubdir() + "/";
+    const std::string baseDir = _shaderDirectory + "/" + getShaderSubdir() + "/";
     bgfx::ShaderHandle vsh = loadShader(baseDir + vsName + ".bin");
     bgfx::ShaderHandle fsh = loadShader(baseDir + fsName + ".bin");
 

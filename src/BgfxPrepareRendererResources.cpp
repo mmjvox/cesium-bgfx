@@ -1,4 +1,4 @@
-#include "BgfxPrepareRendererResources.h"
+#include <cesium_bgfx/BgfxPrepareRendererResources.h>
 
 #include <Cesium3DTilesSelection/Tile.h>
 #include <CesiumAsync/AsyncSystem.h>
