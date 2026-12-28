@@ -40,7 +40,7 @@ target_link_libraries(my_app PRIVATE cesium_bgfx::static)   # or cesium_bgfx::sh
 #include <cesium_bgfx/GlobeViewer.h>
 
 int main() {
-    cesium_bgfx::AppConfig config;
+    cesium_bgfx::GlobeViewerConfig config;
     config.source.tilesetUrl = "file:///path/to/tileset.json";   // or ionAccessToken / ionAssetId
     config.applyQualityPreset(cesium_bgfx::QualityPreset::Medium);
     config.hardware.diskCache.enabled = true;
@@ -50,7 +50,7 @@ int main() {
 }
 ```
 
-`AppConfig` groups the settings by purpose:
+`GlobeViewerConfig` groups the settings by purpose:
 
 | Section | Controls |
 | --- | --- |

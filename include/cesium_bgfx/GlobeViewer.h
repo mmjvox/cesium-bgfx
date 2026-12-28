@@ -1,6 +1,6 @@
 #pragma once
 
-#include <cesium_bgfx/AppConfig.h>
+#include <cesium_bgfx/GlobeViewerConfig.h>
 #include <cesium_bgfx/Export.h>
 #include <cesium_bgfx/GlobeCamera.h>
 
@@ -11,7 +11,7 @@ namespace cesium_bgfx {
 // High-level entry point: owns the window, bgfx, the 3D Tiles streaming
 // pipeline, sky, camera and HUD. Minimal use:
 //
-//     cesium_bgfx::AppConfig config;
+//     cesium_bgfx::GlobeViewerConfig config;
 //     config.tilesetUrl = "https://example.com/tileset.json";
 //     return cesium_bgfx::GlobeViewer(config).run();
 //
@@ -19,7 +19,7 @@ namespace cesium_bgfx {
 // it returns false, then shutdown() (also done by the destructor).
 class CESIUM_BGFX_API GlobeViewer {
 public:
-    explicit GlobeViewer(AppConfig config = {});
+    explicit GlobeViewer(GlobeViewerConfig config = {});
     ~GlobeViewer();
 
     GlobeViewer(const GlobeViewer&) = delete;
@@ -44,7 +44,7 @@ public:
     void requestQuit() noexcept;
 
     bool isInitialized() const noexcept;
-    AppConfig& config() noexcept;
+    GlobeViewerConfig& config() noexcept;
     GlobeCamera& camera() noexcept;
 
 private:

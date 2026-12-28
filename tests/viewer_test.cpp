@@ -1,5 +1,5 @@
 // Command-line front end for the cesium-bgfx library: parses arguments into an
-// AppConfig and hands it to GlobeViewer.
+// GlobeViewerConfig and hands it to GlobeViewer.
 #include <cesium_bgfx/GlobeViewer.h>
 
 #include <charconv>
@@ -129,7 +129,7 @@ bool parseGpuVendor(const std::string& name, uint16_t& out) {
 
 bool isPowerOfTwo(uint32_t v) { return v >= 1 && (v & (v - 1)) == 0; }
 
-ParseResult parseArgs(int argc, char** argv, cesium_bgfx::AppConfig& config) {
+ParseResult parseArgs(int argc, char** argv, cesium_bgfx::GlobeViewerConfig& config) {
     using cesium_bgfx::QualityPreset;
 
     if (const char* envToken = std::getenv("CESIUM_ION_TOKEN")) {
@@ -274,7 +274,7 @@ ParseResult parseArgs(int argc, char** argv, cesium_bgfx::AppConfig& config) {
 } // namespace
 
 int main(int argc, char** argv) {
-    cesium_bgfx::AppConfig config;
+    cesium_bgfx::GlobeViewerConfig config;
     config.handleQuitSignals = true;
 
     const ParseResult parsed = parseArgs(argc, argv, config);

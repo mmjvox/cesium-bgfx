@@ -143,7 +143,7 @@ struct ScreenshotSettings {
 // ---------------------------------------------------------------------------
 // Everything GlobeViewer needs.
 // ---------------------------------------------------------------------------
-struct AppConfig {
+struct GlobeViewerConfig {
     DisplaySettings display{};
     QualitySettings quality{};
     HardwareSettings hardware{};
@@ -156,7 +156,7 @@ struct AppConfig {
     bool handleQuitSignals = false;
 
     // Replaces `quality` with a preset (and returns *this for chaining).
-    AppConfig& applyQualityPreset(QualityPreset preset) noexcept {
+    GlobeViewerConfig& applyQualityPreset(QualityPreset preset) noexcept {
         quality = QualitySettings::fromPreset(preset);
         return *this;
     }

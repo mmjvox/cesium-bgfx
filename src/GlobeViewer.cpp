@@ -51,7 +51,7 @@ constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
 constexpr bgfx::ViewId kMainView  = 0;
 constexpr bgfx::ViewId kBlendView = 1;
 
-// Set from SIGINT / SIGTERM (AppConfig::handleQuitSignals).
+// Set from SIGINT / SIGTERM (GlobeViewerConfig::handleQuitSignals).
 std::atomic<bool> gSignalQuit{false};
 
 extern "C" void onQuitSignal(int /*signal*/) { gSignalQuit.store(true); }
@@ -131,7 +131,7 @@ void logPickResult(const PickResult& pick) {
 }  // namespace
 
 struct GlobeViewer::Impl {
-    explicit Impl(AppConfig cfg)
+    explicit Impl(GlobeViewerConfig cfg)
         : config(std::move(cfg)),
           pTaskProcessor(std::make_shared<ThreadPoolTaskProcessor>(config.hardware.workerThreads)),
           asyncSystem(pTaskProcessor) {}
@@ -140,7 +140,7 @@ struct GlobeViewer::Impl {
     bool renderFrame();
     void shutdown();
 
-    AppConfig config;
+    GlobeViewerConfig config;
     BgfxContext bgfxContext;
     SkyRenderer skyRenderer;
     bgfx::ProgramHandle tileProgram      = BGFX_INVALID_HANDLE;
@@ -667,7 +667,7 @@ void GlobeViewer::Impl::shutdown() {
     bgfxContext.shutdown();
 }
 
-GlobeViewer::GlobeViewer(AppConfig config) : _impl(std::make_unique<Impl>(std::move(config))) {}
+GlobeViewer::GlobeViewer(GlobeViewerConfig config) : _impl(std::make_unique<Impl>(std::move(config))) {}
 
 GlobeViewer::~GlobeViewer() { shutdown(); }
 
@@ -704,7 +704,7 @@ void GlobeViewer::requestQuit() noexcept { _impl->quitRequested.store(true); }
 
 bool GlobeViewer::isInitialized() const noexcept { return _impl->initialized; }
 
-AppConfig& GlobeViewer::config() noexcept { return _impl->config; }
+GlobeViewerConfig& GlobeViewer::config() noexcept { return _impl->config; }
 
 GlobeCamera& GlobeViewer::camera() noexcept { return _impl->camera; }
 

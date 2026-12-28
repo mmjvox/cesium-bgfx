@@ -1,4 +1,4 @@
-#include <cesium_bgfx/AppConfig.h>
+#include <cesium_bgfx/GlobeViewerConfig.h>
 
 namespace cesium_bgfx {
 

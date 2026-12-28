@@ -115,7 +115,7 @@ BgfxContext::~BgfxContext() {
     shutdown();
 }
 
-bool BgfxContext::init(const AppConfig& config) {
+bool BgfxContext::init(const GlobeViewerConfig& config) {
     const DisplaySettings& display = config.display;
     const uint32_t msaaSamples = config.quality.msaaSamples;
     uint32_t width = display.width;

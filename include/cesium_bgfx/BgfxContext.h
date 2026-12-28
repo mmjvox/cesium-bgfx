@@ -1,6 +1,6 @@
 #pragma once
 
-#include <cesium_bgfx/AppConfig.h>
+#include <cesium_bgfx/GlobeViewerConfig.h>
 #include <cesium_bgfx/Export.h>
 #include <bgfx/bgfx.h>
 
@@ -22,7 +22,7 @@ public:
 
     // Creates the window and initializes bgfx from the display, quality and
     // hardware sections of the config.
-    bool init(const AppConfig& config);
+    bool init(const GlobeViewerConfig& config);
 
     void shutdown();
 

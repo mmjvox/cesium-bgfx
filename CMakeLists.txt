@@ -154,7 +154,7 @@ option(CESIUM_BGFX_BUILD_STATIC "Build the cesium_bgfx static library" ON)
 option(CESIUM_BGFX_BUILD_SHARED "Build the cesium_bgfx shared library" ON)
 
 set(CESIUM_BGFX_SOURCES
-    src/AppConfig.cpp
+    src/GlobeViewerConfig.cpp
     src/BgfxContext.cpp
     src/BgfxPrepareRendererResources.cpp
     src/GlobeCamera.cpp
