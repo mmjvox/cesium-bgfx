@@ -28,6 +28,11 @@ public:
 
     void handleResizeIfNeeded();
 
+    // Applies title, resizable, vsync, fullscreen, monitor and size to the
+    // running window (maxFps is read by the caller's frame loop). The window
+    // is not recreated.
+    void applyDisplay(const DisplaySettings& display);
+
     // Changes MSAA (clamped to GPU support) and anisotropic filtering after
     // init. Resets the swap chain.
     void reconfigure(uint32_t msaaSamples, bool anisotropicFiltering);
@@ -56,6 +61,9 @@ private:
     std::string getShaderSubdir() const;
 
     std::string _shaderDirectory;
+    DisplaySettings _display{};
+    int _windowedX = 100;
+    int _windowedY = 100;
     GLFWwindow* _window = nullptr;
     uint32_t _width = 0;
     uint32_t _height = 0;

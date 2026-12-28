@@ -61,6 +61,44 @@ int main() {
 | `lighting`, `camera` | sun, fog, ambient; initial camera target and view |
 | `screenshot` | capture a PNG once loaded, then exit |
 
+### Changing settings while running
+
+Every setting can be changed on a running viewer, from the thread that calls
+`renderFrame()`:
+
+```cpp
+viewer.setQualityPreset(cesium_bgfx::QualityPreset::Low);
+
+auto display = viewer.config().display;
+display.fullscreen = true;
+display.width = display.height = 0;          // native resolution
+viewer.setDisplay(display);
+
+auto hw = viewer.config().hardware;
+hw.workerThreads = 4;
+hw.diskCache.enabled = true;
+viewer.setHardware(hw);
+```
+
+`setConfig`, `setQuality`, `setQualityPreset`, `setHardware`, `setDisplay`,
+`setSource`, `setLighting` and `setScreenshot` compare the new values with the
+current ones and change only what differs. `config()` is read-only, so a change
+never silently does nothing.
+
+| Change | What happens |
+| --- | --- |
+| lighting, FPS cap, camera view | Applied immediately |
+| screen-space error, descendant limit, tile loads, tile cache size | Set on the live tileset |
+| MSAA, anisotropic filtering, vsync, window size, fullscreen, monitor, title | Set on the live window and swap chain |
+| worker threads | The thread pool grows or shrinks (running tasks finish first) |
+| overlay source or detail | The overlay is re-created |
+| tileset source, disk cache | The tileset is re-created and tiles reload (from the disk cache if enabled) |
+| renderer or GPU | Graphics are restarted with a new window; the camera view is kept |
+
+In the viewer, `F` toggles fullscreen, `V` vsync, `C` the disk cache, and `0`-`4`
+choose the quality preset (Auto, Low, Medium, High, Ultra). Turn this off with
+`config.runtimeHotkeys = false`.
+
 ### Choosing settings for the hardware
 
 ```cpp
@@ -82,7 +120,8 @@ config.applyQualityPreset(cesium_bgfx::QualityPreset::Auto);
    time is invisible, so it probes a sharper step now and then and backs off if
    that costs frames.
 
-Both parts can be used alone: `config.quality.autoDetect`,
+Auto-detected values become ordinary settings once chosen, so a later
+`setHardware()` or `setQuality()` is not overridden. Both parts can be used alone: `config.quality.autoDetect`,
 `config.hardware.autoTune` and `config.quality.adaptive.enabled`. Explicit
 values win in the viewer: `--sse`, `--msaa` and `--no-aniso` turn off the
 quality auto-detection, and `--loads` and `--cache-mb` turn off the hardware
@@ -90,8 +129,8 @@ auto-tune.
 
 `GlobeViewer` owns the window, bgfx, streaming, camera, sky and HUD. To drive
 your own loop, call `initialize()`, then `renderFrame()` until it returns
-false, then `shutdown()`. `camera()` and `config()` give access to the camera
-and live settings. `tests/viewer_test.cpp` is the same thing behind a
+false, then `shutdown()`. `camera()` gives access to the camera and `config()`
+shows the current settings. `tests/viewer_test.cpp` is the same thing behind a
 command-line parser.
 
 `cesium_bgfx::cesium_bgfx` picks the static library unless `BUILD_SHARED_LIBS`

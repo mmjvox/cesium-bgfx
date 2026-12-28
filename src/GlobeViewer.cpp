@@ -38,6 +38,7 @@
 #include <glm/mat3x3.hpp>
 #include <glm/mat4x4.hpp>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -142,6 +143,17 @@ struct GlobeViewer::Impl {
     bool renderFrame();
     void shutdown();
 
+    void resolveAuto(GlobeViewerConfig& cfg);
+    std::shared_ptr<CesiumAsync::IAssetAccessor> makeAssetAccessor();
+    void createTileset();
+    void destroyTileset();
+    void createOverlay();
+    void makeAdaptive();
+    void armScreenshot();
+    bool apply(GlobeViewerConfig next);
+    bool restartGraphics(GlobeViewerConfig next);
+    void handleHotkeys(GLFWwindow* window);
+
     GlobeViewerConfig config;
     BgfxContext bgfxContext;
     SkyRenderer skyRenderer;
@@ -188,6 +200,13 @@ struct GlobeViewer::Impl {
     uint64_t framesSinceLog = 0;
     bool loggedRootTile     = false;
 
+    // Settings change requested from inside a frame (hotkeys), applied at the
+    // start of the next one.
+    std::optional<GlobeViewerConfig> pendingConfig;
+    bool prevHotkey[8]  = {};
+    uint32_t windowedWidth  = 0;
+    uint32_t windowedHeight = 0;
+
     PickResult lastPick;
     bool prevPKey      = false;
     bool prevLeftClick = false;
@@ -195,6 +214,288 @@ struct GlobeViewer::Impl {
     double pressMouseY = 0.0;
     std::vector<Cesium3DTilesSelection::Tile::ConstPointer> lastRenderedTiles;
 };
+
+// Fills the hardware-dependent parts of `cfg` when quality.autoDetect or
+// hardware.autoTune is set. Needs bgfx to be initialized.
+void GlobeViewer::Impl::resolveAuto(GlobeViewerConfig& cfg) {
+    if (!cfg.quality.autoDetect && !cfg.hardware.autoTune) {
+        return;
+    }
+    const SystemInfo system = HardwareProbe::querySystem();
+    const GpuInfo gpu       = HardwareProbe::queryGpu();
+    const HardwareRecommendation rec = HardwareProbe::recommend(
+        system, gpu, static_cast<uint64_t>(bgfxContext.getWidth()) * bgfxContext.getHeight());
+    std::printf("Hardware: %u CPU threads, %.1f GB RAM (%.1f GB free), GPU %s (0x%04x:0x%04x)\n",
+                system.cpuThreads, static_cast<double>(system.totalRamBytes) / 1.0e9,
+                static_cast<double>(system.availableRamBytes) / 1.0e9, gpu.vendorName.c_str(), gpu.vendorId,
+                gpu.deviceId);
+    if (cfg.quality.autoDetect) {
+        const AdaptiveQualitySettings adaptive = cfg.quality.adaptive;
+        cfg.quality                            = QualitySettings::fromPreset(rec.preset);
+        cfg.quality.adaptive                   = adaptive;
+        static const char* const kNames[]      = {"Low", "Medium", "High", "Ultra", "Auto"};
+        std::printf("Auto quality: %s (SSE %.0f, %ux MSAA requested)\n", kNames[static_cast<int>(rec.preset)],
+                    cfg.quality.maximumScreenSpaceError, cfg.quality.msaaSamples);
+    }
+    if (cfg.hardware.autoTune) {
+        cfg.hardware.maximumSimultaneousTileLoads = rec.maximumSimultaneousTileLoads;
+        cfg.hardware.maximumCachedBytes           = rec.maximumCachedBytes;
+        std::printf("Auto tune: %u simultaneous loads, %lld MB tile cache\n", rec.maximumSimultaneousTileLoads,
+                    static_cast<long long>(rec.maximumCachedBytes / (1024 * 1024)));
+    }
+    // The chosen values are now ordinary settings. Clearing the flags keeps a
+    // later setHardware() / setQuality() from being overridden again.
+    cfg.quality.autoDetect = false;
+    cfg.hardware.autoTune  = false;
+}
+
+std::shared_ptr<CesiumAsync::IAssetAccessor> GlobeViewer::Impl::makeAssetAccessor() {
+    CesiumCurl::CurlAssetAccessorOptions curlOptions{};
+    curlOptions.userAgent = "cesium-bgfx/0.2";
+    for (const char* caPath :
+         {"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"}) {
+        if (std::filesystem::exists(caPath)) {
+            curlOptions.certificateFile = caPath;
+            break;
+        }
+    }
+    std::shared_ptr<CesiumAsync::IAssetAccessor> accessor =
+        std::make_shared<CesiumCurl::CurlAssetAccessor>(curlOptions);
+
+    // Optional persistent HTTP cache in front of the network.
+    if (config.hardware.diskCache.enabled) {
+        std::string cachePath = config.hardware.diskCache.path;
+        if (cachePath.empty()) {
+            cachePath = (std::filesystem::temp_directory_path() / "cesium-bgfx-cache.db").string();
+        }
+        try {
+            auto pCacheDatabase = std::make_shared<CesiumAsync::SqliteCache>(
+                spdlog::default_logger(), cachePath, config.hardware.diskCache.maxItems);
+            accessor = std::make_shared<CesiumAsync::CachingAssetAccessor>(spdlog::default_logger(), accessor,
+                                                                           pCacheDatabase);
+            std::printf("Disk cache: %s\n", cachePath.c_str());
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "Warning: disk cache disabled (%s: %s)\n", cachePath.c_str(), e.what());
+        }
+    }
+    return accessor;
+}
+
+void GlobeViewer::Impl::createOverlay() {
+    if (!tileset) {
+        return;
+    }
+    CesiumRasterOverlays::RasterOverlayOptions overlayOptions{};
+    overlayOptions.maximumScreenSpaceError = config.quality.overlayMaximumScreenSpaceError;
+    overlayOptions.maximumTextureSize      = std::min<int32_t>(
+        config.quality.overlayMaximumTextureSize, static_cast<int32_t>(bgfx::getCaps()->limits.maxTextureSize));
+    if (config.source.overlayIonAssetId > 0 && !config.source.ionAccessToken.empty()) {
+        std::printf("Attaching Cesium ion Raster Overlay Asset ID: %lld\n",
+                    static_cast<long long>(config.source.overlayIonAssetId));
+        tileset->getOverlays().add(new CesiumRasterOverlays::IonRasterOverlay(
+            "IonOverlay", config.source.overlayIonAssetId, config.source.ionAccessToken, overlayOptions));
+    } else if (config.source.overlayIonAssetId > 0) {
+        std::fprintf(stderr, "Warning: an ion overlay needs an ion access token; overlay ignored.\n");
+    } else if (!config.source.overlayTmsUrl.empty()) {
+        std::printf("Attaching TMS Raster Overlay: %s\n", config.source.overlayTmsUrl.c_str());
+        tileset->getOverlays().add(new CesiumRasterOverlays::TileMapServiceRasterOverlay(
+            "TmsOverlay", config.source.overlayTmsUrl, {}, {}, overlayOptions));
+    }
+}
+
+void GlobeViewer::Impl::createTileset() {
+    pAssetAccessor = makeAssetAccessor();
+    pCreditSystem  = std::make_shared<CesiumUtility::CreditSystem>();
+
+    Cesium3DTilesSelection::TilesetExternals externals{pAssetAccessor, pRendererResources, asyncSystem,
+                                                       pCreditSystem};
+
+    Cesium3DTilesSelection::TilesetOptions tilesetOptions{};
+    tilesetOptions.maximumScreenSpaceError      = config.quality.maximumScreenSpaceError;
+    tilesetOptions.maximumCachedBytes           = config.hardware.maximumCachedBytes;
+    tilesetOptions.maximumSimultaneousTileLoads = config.hardware.maximumSimultaneousTileLoads;
+    tilesetOptions.loadingDescendantLimit       = config.quality.loadingDescendantLimit;
+    // Siblings outside the view cost bandwidth without adding detail on screen
+    // (CesiumJS does not preload them either).
+    tilesetOptions.preloadSiblings = false;
+    tilesetOptions.contentOptions.ktx2TranscodeTargets =
+        cesium_bgfx::BgfxPrepareRendererResources::queryKtx2TranscodeTargets();
+    tilesetOptions.loadErrorCallback = [](const Cesium3DTilesSelection::TilesetLoadFailureDetails& details) {
+        std::fprintf(stderr, "[Cesium Tileset Load Error] HTTP %d: %s\n", details.statusCode,
+                     details.message.c_str());
+    };
+
+    // Instantiate the tileset from a URL or Cesium ion.
+    if (!config.source.tilesetUrl.empty()) {
+        std::printf("Streaming 3D Tileset from URL: %s\n", config.source.tilesetUrl.c_str());
+        tileset =
+            std::make_unique<Cesium3DTilesSelection::Tileset>(externals, config.source.tilesetUrl, tilesetOptions);
+    } else if (!config.source.ionAccessToken.empty()) {
+        std::printf("Streaming 3D Tileset from Cesium ion Asset ID: %lld\n",
+                    static_cast<long long>(config.source.ionAssetId));
+        tileset = std::make_unique<Cesium3DTilesSelection::Tileset>(externals, config.source.ionAssetId,
+                                                                    config.source.ionAccessToken, tilesetOptions);
+    } else {
+        std::printf(
+            "Note: No tileset URL or Cesium ion access token supplied.\n"
+            "Set source.tilesetUrl or source.ionAccessToken to stream a 3D Tileset.\n");
+    }
+    loggedRootTile = false;
+    createOverlay();
+}
+
+void GlobeViewer::Impl::destroyTileset() {
+    if (!tileset) {
+        return;
+    }
+    // Release tile references first: they must not outlive the tileset.
+    lastRenderedTiles.clear();
+    lastPick.pTile         = nullptr;
+    auto destructionFuture = tileset->getAsyncDestructionCompleteEvent();
+    tileset.reset();
+    while (!destructionFuture.isReady()) {
+        asyncSystem.dispatchMainThreadTasks();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    pAssetAccessor.reset();
+}
+
+// (Re)creates the adaptive controller from the current config.
+void GlobeViewer::Impl::makeAdaptive() {
+    adaptiveQuality.reset();
+    if (!config.quality.adaptive.enabled || !config.screenshot.path.empty()) {
+        return;
+    }
+    double targetFps = config.quality.adaptive.targetFps;
+    if (targetFps <= 0.0) {
+        targetFps = 60.0;
+        if (const GLFWvidmode* mode = glfwGetVideoMode(glfwGetPrimaryMonitor())) {
+            targetFps = std::clamp(static_cast<double>(mode->refreshRate), 30.0, 144.0);
+        }
+    }
+    if (!config.display.vsync && config.display.maxFps > 0) {
+        targetFps = std::min(targetFps, static_cast<double>(config.display.maxFps));
+    }
+    adaptiveQuality = std::make_unique<AdaptiveQualityController>(
+        config.quality.adaptive, config.quality.maximumScreenSpaceError, targetFps);
+    std::printf("Adaptive quality: target %.0f fps, SSE %.0f-%.0f\n", targetFps,
+                config.quality.maximumScreenSpaceError, config.quality.adaptive.maxScreenSpaceError);
+}
+
+void GlobeViewer::Impl::armScreenshot() {
+    screenshotMode  = !config.screenshot.path.empty();
+    settledFrames   = 0;
+    framesUntilExit = -1;
+    nextProgressLog = 5.0;
+    framesSinceLog  = 0;
+    screenshotStart = std::chrono::steady_clock::now();
+    bgfx::setDebug(screenshotMode ? BGFX_DEBUG_NONE : BGFX_DEBUG_TEXT);
+}
+
+// Applies a complete new configuration to the running viewer, changing only
+// what differs. Returns false if the graphics had to be restarted and that
+// failed (the viewer is then closed).
+bool GlobeViewer::Impl::apply(GlobeViewerConfig next) {
+    if (!initialized) {
+        config = std::move(next);
+        return true;
+    }
+    if (next == config) {
+        return true;
+    }
+    resolveAuto(next);
+
+    // A different renderer or GPU needs a new bgfx instance and window.
+    if (next.hardware.rendererType != config.hardware.rendererType ||
+        next.hardware.gpuVendorId != config.hardware.gpuVendorId ||
+        next.hardware.gpuDeviceId != config.hardware.gpuDeviceId) {
+        return restartGraphics(std::move(next));
+    }
+
+    const GlobeViewerConfig old = config;
+    config                      = next;
+
+    // Display.
+    if (next.display != old.display) {
+        bgfxContext.applyDisplay(next.display);
+    }
+
+    // MSAA and anisotropic filtering live in the swap chain.
+    if (next.quality.msaaSamples != old.quality.msaaSamples ||
+        next.quality.anisotropicFiltering != old.quality.anisotropicFiltering) {
+        bgfxContext.reconfigure(next.quality.msaaSamples, next.quality.anisotropicFiltering);
+    }
+
+    // CPU threads.
+    if (next.hardware.workerThreads != old.hardware.workerThreads) {
+        pTaskProcessor->setThreadCount(next.hardware.workerThreads);
+    }
+
+    // Disk cache and tileset source need a new tileset; everything else can
+    // be changed on the existing one.
+    const bool sourceChanged = next.source.tilesetUrl != old.source.tilesetUrl ||
+                               next.source.ionAssetId != old.source.ionAssetId ||
+                               next.source.ionAccessToken != old.source.ionAccessToken;
+    const bool rebuild       = sourceChanged || next.hardware.diskCache != old.hardware.diskCache;
+    const bool overlayChanged = next.source.overlayIonAssetId != old.source.overlayIonAssetId ||
+                                next.source.overlayTmsUrl != old.source.overlayTmsUrl ||
+                                next.quality.overlayMaximumScreenSpaceError !=
+                                    old.quality.overlayMaximumScreenSpaceError ||
+                                next.quality.overlayMaximumTextureSize != old.quality.overlayMaximumTextureSize;
+    if (rebuild) {
+        destroyTileset();
+        createTileset();
+    } else if (tileset) {
+        auto& options                       = tileset->getOptions();
+        options.maximumScreenSpaceError      = next.quality.maximumScreenSpaceError;
+        options.loadingDescendantLimit       = next.quality.loadingDescendantLimit;
+        options.maximumSimultaneousTileLoads = next.hardware.maximumSimultaneousTileLoads;
+        options.maximumCachedBytes           = next.hardware.maximumCachedBytes;
+        if (overlayChanged) {
+            std::vector<CesiumUtility::IntrusivePointer<const CesiumRasterOverlays::RasterOverlay>> existing;
+            for (auto it = tileset->getOverlays().begin(); it != tileset->getOverlays().end(); ++it) {
+                existing.push_back(*it);
+            }
+            for (const auto& overlay : existing) {
+                tileset->getOverlays().remove(overlay);
+            }
+            createOverlay();
+        }
+    }
+
+    // Adaptive controller: depends on quality, vsync and the FPS cap.
+    if (next.quality != old.quality || next.display.vsync != old.display.vsync ||
+        next.display.maxFps != old.display.maxFps || next.screenshot != old.screenshot) {
+        makeAdaptive();
+    }
+
+    if (next.camera != old.camera) {
+        camera.setTarget(next.camera.longitudeDeg, next.camera.latitudeDeg, next.camera.targetHeight,
+                         next.camera.distance, next.camera.headingDeg, next.camera.pitchDeg);
+    }
+    if (next.screenshot != old.screenshot) {
+        armScreenshot();
+    }
+    if (next.handleQuitSignals && !old.handleQuitSignals) {
+        std::signal(SIGINT, onQuitSignal);
+        std::signal(SIGTERM, onQuitSignal);
+    }
+    return true;
+}
+
+bool GlobeViewer::Impl::restartGraphics(GlobeViewerConfig next) {
+    std::printf("Restarting graphics for the new renderer / GPU...\n");
+    const GlobeCamera::View view = camera.getView();
+    shutdown();
+    config = std::move(next);
+    if (!initialize()) {
+        initialized = false;
+        return false;
+    }
+    initialized = true;
+    camera.setView(view);
+    return true;
+}
 
 bool GlobeViewer::Impl::initialize() {
     // 1. Initialize GLFW window and bgfx graphics context.
@@ -212,32 +513,8 @@ bool GlobeViewer::Impl::initialize() {
     bgfx::setViewMode(kBlendView, bgfx::ViewMode::DepthDescending);
 
     // Pick settings for the detected hardware (QualityPreset::Auto / autoTune).
-    if (config.quality.autoDetect || config.hardware.autoTune) {
-        const SystemInfo system = HardwareProbe::querySystem();
-        const GpuInfo gpu = HardwareProbe::queryGpu();
-        const HardwareRecommendation rec = HardwareProbe::recommend(
-            system, gpu, static_cast<uint64_t>(bgfxContext.getWidth()) * bgfxContext.getHeight());
-        std::printf("Hardware: %u CPU threads, %.1f GB RAM (%.1f GB free), GPU %s (0x%04x:0x%04x)\n",
-                    system.cpuThreads, static_cast<double>(system.totalRamBytes) / 1.0e9,
-                    static_cast<double>(system.availableRamBytes) / 1.0e9, gpu.vendorName.c_str(),
-                    gpu.vendorId, gpu.deviceId);
-        if (config.quality.autoDetect) {
-            const AdaptiveQualitySettings adaptive = config.quality.adaptive;
-            config.quality = QualitySettings::fromPreset(rec.preset);
-            config.quality.adaptive = adaptive;
-            bgfxContext.reconfigure(config.quality.msaaSamples, config.quality.anisotropicFiltering);
-            static const char* const kNames[] = {"Low", "Medium", "High", "Ultra", "Auto"};
-            std::printf("Auto quality: %s (SSE %.0f, %ux MSAA)\n", kNames[static_cast<int>(rec.preset)],
-                        config.quality.maximumScreenSpaceError, bgfxContext.getMsaaSamples());
-        }
-        if (config.hardware.autoTune) {
-            config.hardware.maximumSimultaneousTileLoads = rec.maximumSimultaneousTileLoads;
-            config.hardware.maximumCachedBytes = rec.maximumCachedBytes;
-            std::printf("Auto tune: %u simultaneous loads, %lld MB tile cache\n",
-                        rec.maximumSimultaneousTileLoads,
-                        static_cast<long long>(rec.maximumCachedBytes / (1024 * 1024)));
-        }
-    }
+    resolveAuto(config);
+    bgfxContext.reconfigure(config.quality.msaaSamples, config.quality.anisotropicFiltering);
 
     // 2. Load tile PBR shader program, sky renderer, and uniforms.
     tileProgram = bgfxContext.loadProgram("vs_tile", "fs_tile");
@@ -269,117 +546,17 @@ bool GlobeViewer::Impl::initialize() {
     uCameraUp        = bgfx::createUniform("u_cameraUp", bgfx::UniformType::Vec4);
     uMaterialFlags   = bgfx::createUniform("u_materialFlags", bgfx::UniformType::Vec4);
 
-    // 3. Set up Cesium AsyncSystem, CurlAssetAccessor, and BgfxPrepareRendererResources.
-
-    CesiumCurl::CurlAssetAccessorOptions curlOptions{};
-    curlOptions.userAgent = "cesium-bgfx/0.2";
-    for (const char* caPath :
-         {"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"}) {
-        if (std::filesystem::exists(caPath)) {
-            curlOptions.certificateFile = caPath;
-            break;
-        }
-    }
-    pAssetAccessor = std::make_shared<CesiumCurl::CurlAssetAccessor>(curlOptions);
-
-    // Optional persistent HTTP cache in front of the network.
-    if (config.hardware.diskCache.enabled) {
-        std::string cachePath = config.hardware.diskCache.path;
-        if (cachePath.empty()) {
-            cachePath = (std::filesystem::temp_directory_path() / "cesium-bgfx-cache.db").string();
-        }
-        try {
-            auto pCacheDatabase = std::make_shared<CesiumAsync::SqliteCache>(
-                spdlog::default_logger(), cachePath, config.hardware.diskCache.maxItems);
-            pAssetAccessor = std::make_shared<CesiumAsync::CachingAssetAccessor>(
-                spdlog::default_logger(), pAssetAccessor, pCacheDatabase);
-            std::printf("Disk cache: %s\n", cachePath.c_str());
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "Warning: disk cache disabled (%s: %s)\n", cachePath.c_str(), e.what());
-        }
-    }
-
-    pRendererResources = std::make_shared<cesium_bgfx::BgfxPrepareRendererResources>();
+    // 3. GPU resources for tile content, then the tileset itself.
+    pRendererResources = std::make_shared<BgfxPrepareRendererResources>();
     pRendererResources->initGpuResources();
-
-    pCreditSystem = std::make_shared<CesiumUtility::CreditSystem>();
-
-    Cesium3DTilesSelection::TilesetExternals externals{pAssetAccessor, pRendererResources, asyncSystem,
-                                                       pCreditSystem};
-
-    Cesium3DTilesSelection::TilesetOptions tilesetOptions{};
-    tilesetOptions.maximumScreenSpaceError      = config.quality.maximumScreenSpaceError;
-    tilesetOptions.maximumCachedBytes           = config.hardware.maximumCachedBytes;
-    tilesetOptions.maximumSimultaneousTileLoads = config.hardware.maximumSimultaneousTileLoads;
-    tilesetOptions.loadingDescendantLimit       = config.quality.loadingDescendantLimit;
-    // Siblings outside the view cost bandwidth without adding detail on screen
-    // (CesiumJS does not preload them either).
-    tilesetOptions.preloadSiblings = false;
-    tilesetOptions.contentOptions.ktx2TranscodeTargets =
-        cesium_bgfx::BgfxPrepareRendererResources::queryKtx2TranscodeTargets();
-    tilesetOptions.loadErrorCallback = [](const Cesium3DTilesSelection::TilesetLoadFailureDetails& details) {
-        std::fprintf(stderr, "[Cesium Tileset Load Error] HTTP %d: %s\n", details.statusCode,
-                     details.message.c_str());
-    };
-
-    // 4. Instantiate Cesium Tileset from URL or Cesium ion.
-    if (!config.source.tilesetUrl.empty()) {
-        std::printf("Streaming 3D Tileset from URL: %s\n", config.source.tilesetUrl.c_str());
-        tileset =
-            std::make_unique<Cesium3DTilesSelection::Tileset>(externals, config.source.tilesetUrl, tilesetOptions);
-    } else if (!config.source.ionAccessToken.empty()) {
-        std::printf("Streaming 3D Tileset from Cesium ion Asset ID: %lld\n",
-                    static_cast<long long>(config.source.ionAssetId));
-        tileset = std::make_unique<Cesium3DTilesSelection::Tileset>(externals, config.source.ionAssetId,
-                                                                    config.source.ionAccessToken, tilesetOptions);
-    } else {
-        std::printf(
-            "Note: No --url or --ion-token / CESIUM_ION_TOKEN supplied.\n"
-            "Pass --url <tileset.json> or --ion-token <token> to stream a 3D Tileset.\n");
-    }
-
-    // Attach optional Raster Overlay (imagery draping)
-    CesiumRasterOverlays::RasterOverlayOptions overlayOptions{};
-    overlayOptions.maximumScreenSpaceError = config.quality.overlayMaximumScreenSpaceError;
-    overlayOptions.maximumTextureSize      = std::min<int32_t>(
-        config.quality.overlayMaximumTextureSize, static_cast<int32_t>(bgfx::getCaps()->limits.maxTextureSize));
-    if (tileset) {
-        if (config.source.overlayIonAssetId > 0 && !config.source.ionAccessToken.empty()) {
-            std::printf("Attaching Cesium ion Raster Overlay Asset ID: %lld\n",
-                        static_cast<long long>(config.source.overlayIonAssetId));
-            tileset->getOverlays().add(new CesiumRasterOverlays::IonRasterOverlay(
-                "IonOverlay", config.source.overlayIonAssetId, config.source.ionAccessToken, overlayOptions));
-        } else if (config.source.overlayIonAssetId > 0) {
-            std::fprintf(stderr, "Warning: --overlay-ion needs --ion-token; overlay ignored.\n");
-        } else if (!config.source.overlayTmsUrl.empty()) {
-            std::printf("Attaching TMS Raster Overlay: %s\n", config.source.overlayTmsUrl.c_str());
-            tileset->getOverlays().add(new CesiumRasterOverlays::TileMapServiceRasterOverlay(
-                "TmsOverlay", config.source.overlayTmsUrl, {}, {}, overlayOptions));
-        }
-    }
+    createTileset();
 
     // 5. Set up double-precision WGS84 globe camera.
     camera.setTarget(config.camera.longitudeDeg, config.camera.latitudeDeg, config.camera.targetHeight,
                      config.camera.distance, config.camera.headingDeg, config.camera.pitchDeg);
     camera.attachToWindow(bgfxContext.getWindow());
 
-    // Adaptive detail: hold the target frame rate by tuning the screen-space error.
-    if (config.quality.adaptive.enabled && config.screenshot.path.empty()) {
-        double targetFps = config.quality.adaptive.targetFps;
-        if (targetFps <= 0.0) {
-            targetFps = 60.0;
-            if (const GLFWvidmode* mode = glfwGetVideoMode(glfwGetPrimaryMonitor())) {
-                targetFps = std::clamp(static_cast<double>(mode->refreshRate), 30.0, 144.0);
-            }
-        }
-        if (!config.display.vsync && config.display.maxFps > 0) {
-            targetFps = std::min(targetFps, static_cast<double>(config.display.maxFps));
-        }
-        adaptiveQuality = std::make_unique<AdaptiveQualityController>(
-            config.quality.adaptive, config.quality.maximumScreenSpaceError, targetFps);
-        std::printf("Adaptive quality: target %.0f fps, SSE %.0f-%.0f\n", targetFps,
-                    config.quality.maximumScreenSpaceError, config.quality.adaptive.maxScreenSpaceError);
-    }
+    makeAdaptive();
 
     homogeneousDepth = bgfx::getCaps()->homogeneousDepth;
     lastFrameTime    = std::chrono::steady_clock::now();
@@ -395,9 +572,75 @@ bool GlobeViewer::Impl::initialize() {
     return true;
 }
 
+void GlobeViewer::Impl::handleHotkeys(GLFWwindow* window) {
+    // Edge-triggered: returns true once per key press.
+    int slot = 0;
+    auto pressed = [&](int key) {
+        const bool down = glfwGetKey(window, key) == GLFW_PRESS;
+        const bool edge = down && !prevHotkey[slot];
+        prevHotkey[slot++] = down;
+        return edge;
+    };
+    const bool fKey = pressed(GLFW_KEY_F);
+    const bool vKey = pressed(GLFW_KEY_V);
+    const bool cKey = pressed(GLFW_KEY_C);
+    const bool k0   = pressed(GLFW_KEY_0);
+    const bool k1   = pressed(GLFW_KEY_1);
+    const bool k2   = pressed(GLFW_KEY_2);
+    const bool k3   = pressed(GLFW_KEY_3);
+    const bool k4   = pressed(GLFW_KEY_4);
+
+    GlobeViewerConfig next = pendingConfig ? *pendingConfig : config;
+    bool changed           = pendingConfig.has_value();
+    if (fKey) {
+        if (!next.display.fullscreen) {
+            // Remember the windowed size; fullscreen uses the native resolution.
+            windowedWidth  = next.display.width;
+            windowedHeight = next.display.height;
+            next.display.width  = 0;
+            next.display.height = 0;
+        } else {
+            next.display.width  = windowedWidth != 0 ? windowedWidth : 1920;
+            next.display.height = windowedHeight != 0 ? windowedHeight : 1080;
+        }
+        next.display.fullscreen = !next.display.fullscreen;
+        changed                 = true;
+    }
+    if (vKey) {
+        next.display.vsync = !next.display.vsync;
+        changed            = true;
+    }
+    if (cKey) {
+        next.hardware.diskCache.enabled = !next.hardware.diskCache.enabled;
+        changed                         = true;
+    }
+    const struct {
+        bool pressed;
+        QualityPreset preset;
+    } presets[] = {{k0, QualityPreset::Auto}, {k1, QualityPreset::Low},   {k2, QualityPreset::Medium},
+                   {k3, QualityPreset::High}, {k4, QualityPreset::Ultra}};
+    for (const auto& entry : presets) {
+        if (entry.pressed) {
+            // Keep the hardware auto-tune choice made at start-up for Auto only.
+            next.applyQualityPreset(entry.preset);
+            changed = true;
+        }
+    }
+    if (changed) {
+        pendingConfig = std::move(next);
+    }
+}
+
 bool GlobeViewer::Impl::renderFrame() {
     if (gSignalQuit.load() || quitRequested.load()) {
         return false;
+    }
+    if (pendingConfig) {
+        GlobeViewerConfig next = std::move(*pendingConfig);
+        pendingConfig.reset();
+        if (!apply(std::move(next))) {
+            return false;
+        }
     }
     if (glfwWindowShouldClose(bgfxContext.getWindow())) {
         return false;
@@ -407,6 +650,10 @@ bool GlobeViewer::Impl::renderFrame() {
     if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS) {
         glfwSetWindowShouldClose(window, GLFW_TRUE);
         return false;
+    }
+
+    if (config.runtimeHotkeys) {
+        handleHotkeys(window);
     }
 
     const auto now         = std::chrono::steady_clock::now();
@@ -624,6 +871,12 @@ bool GlobeViewer::Impl::renderFrame() {
     }
     bgfx::dbgTextPrintf(
         0, 3, 0x08, "LMB=Pan | RMB=Orbit | Scroll=Zoom | Click/P=Pick | [/] & -/==Sun | R=Reset | ESC=Quit");
+    if (config.runtimeHotkeys) {
+        bgfx::dbgTextPrintf(0, 4, 0x08,
+                            "F=Fullscreen:%s V=VSync:%s C=DiskCache:%s 0-4=Quality(Auto,Low..Ultra) | %ux MSAA",
+                            config.display.fullscreen ? "on" : "off", config.display.vsync ? "on" : "off",
+                            config.hardware.diskCache.enabled ? "on" : "off", bgfxContext.getMsaaSamples());
+    }
 
     // Data providers (Cesium ion, Google) require their attribution on screen.
     const std::string credits = collectCredits(*pCreditSystem);
@@ -684,18 +937,9 @@ void GlobeViewer::Impl::shutdown() {
     }
     initialized = false;
 
-    // 7. Clean shutdown: destroy Tileset and drain async destruction BEFORE bgfx::shutdown().
-    if (tileset) {
-        // Release tile references first: they must not outlive the tileset.
-        lastRenderedTiles.clear();
-        lastPick.pTile         = nullptr;
-        auto destructionFuture = tileset->getAsyncDestructionCompleteEvent();
-        tileset.reset();
-        while (!destructionFuture.isReady()) {
-            asyncSystem.dispatchMainThreadTasks();
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-    }
+    // Destroy the tileset and drain async destruction BEFORE bgfx::shutdown().
+    destroyTileset();
+    adaptiveQuality.reset();
 
     pRendererResources->shutdownGpuResources();
     skyRenderer.shutdown();
@@ -723,7 +967,11 @@ void GlobeViewer::Impl::shutdown() {
     destroyUniform(uTexMR);
     destroyUniform(uTexColor);
 
-    bgfx::destroy(tileProgram);
+    if (bgfx::isValid(tileProgram)) {
+        bgfx::destroy(tileProgram);
+        tileProgram = BGFX_INVALID_HANDLE;
+    }
+    pRendererResources.reset();
     bgfxContext.shutdown();
 }
 
@@ -764,7 +1012,51 @@ void GlobeViewer::requestQuit() noexcept { _impl->quitRequested.store(true); }
 
 bool GlobeViewer::isInitialized() const noexcept { return _impl->initialized; }
 
-GlobeViewerConfig& GlobeViewer::config() noexcept { return _impl->config; }
+const GlobeViewerConfig& GlobeViewer::config() const noexcept { return _impl->config; }
+
+bool GlobeViewer::setConfig(const GlobeViewerConfig& config) { return _impl->apply(config); }
+
+bool GlobeViewer::setQuality(const QualitySettings& quality) {
+    GlobeViewerConfig next = _impl->config;
+    next.quality           = quality;
+    return _impl->apply(std::move(next));
+}
+
+bool GlobeViewer::setQualityPreset(QualityPreset preset) {
+    GlobeViewerConfig next = _impl->config;
+    next.applyQualityPreset(preset);
+    return _impl->apply(std::move(next));
+}
+
+bool GlobeViewer::setHardware(const HardwareSettings& hardware) {
+    GlobeViewerConfig next = _impl->config;
+    next.hardware          = hardware;
+    return _impl->apply(std::move(next));
+}
+
+bool GlobeViewer::setDisplay(const DisplaySettings& display) {
+    GlobeViewerConfig next = _impl->config;
+    next.display           = display;
+    return _impl->apply(std::move(next));
+}
+
+bool GlobeViewer::setSource(const DataSourceSettings& source) {
+    GlobeViewerConfig next = _impl->config;
+    next.source            = source;
+    return _impl->apply(std::move(next));
+}
+
+bool GlobeViewer::setLighting(const LightingSettings& lighting) {
+    GlobeViewerConfig next = _impl->config;
+    next.lighting          = lighting;
+    return _impl->apply(std::move(next));
+}
+
+bool GlobeViewer::setScreenshot(const ScreenshotSettings& screenshot) {
+    GlobeViewerConfig next = _impl->config;
+    next.screenshot        = screenshot;
+    return _impl->apply(std::move(next));
+}
 
 GlobeCamera& GlobeViewer::camera() noexcept { return _impl->camera; }
 

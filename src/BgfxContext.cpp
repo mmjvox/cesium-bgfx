@@ -107,6 +107,28 @@ uint32_t pickMsaaSamples(uint32_t requested, bgfx::TextureFormat::Enum depthForm
     return 1;
 }
 
+// Wayland gives clients no window position.
+void getWindowPos(GLFWwindow* window, int& x, int& y) {
+#if defined(GLFW_VERSION_MINOR) && (GLFW_VERSION_MINOR >= 4)
+    if (glfwGetPlatform() == GLFW_PLATFORM_WAYLAND) {
+        return;
+    }
+#endif
+    glfwGetWindowPos(window, &x, &y);
+}
+
+GLFWmonitor* pickMonitor(int32_t index) {
+    int count = 0;
+    GLFWmonitor** monitors = glfwGetMonitors(&count);
+    if (index >= 0 && index < count) {
+        return monitors[index];
+    }
+    if (index >= 0) {
+        std::fprintf(stderr, "Monitor %d not found; using the primary monitor.\n", index);
+    }
+    return glfwGetPrimaryMonitor();
+}
+
 } // namespace
 
 BgfxContext::BgfxContext() : _shaderDirectory(CESIUM_BGFX_DEFAULT_SHADER_DIR) {}
@@ -142,16 +164,7 @@ bool BgfxContext::init(const GlobeViewerConfig& config) {
 
     GLFWmonitor* monitor = nullptr;
     if (display.fullscreen) {
-        int count = 0;
-        GLFWmonitor** monitors = glfwGetMonitors(&count);
-        if (display.monitorIndex >= 0 && display.monitorIndex < count) {
-            monitor = monitors[display.monitorIndex];
-        } else {
-            if (display.monitorIndex >= 0) {
-                std::fprintf(stderr, "Monitor %d not found; using the primary monitor.\n", display.monitorIndex);
-            }
-            monitor = glfwGetPrimaryMonitor();
-        }
+        monitor = pickMonitor(display.monitorIndex);
         if (monitor) {
             const GLFWvidmode* mode = glfwGetVideoMode(monitor);
             if (mode && (width == 0 || height == 0)) {
@@ -180,6 +193,11 @@ bool BgfxContext::init(const GlobeViewerConfig& config) {
         std::fprintf(stderr, "Failed to create GLFW window.\n");
         glfwTerminate();
         return false;
+    }
+
+    _display = display;
+    if (!display.fullscreen) {
+        getWindowPos(_window, _windowedX, _windowedY);
     }
 
     int fbWidth = 0;
@@ -278,6 +296,60 @@ void BgfxContext::shutdown() {
         _window = nullptr;
         glfwTerminate();
     }
+}
+
+void BgfxContext::applyDisplay(const DisplaySettings& d) {
+    if (!_window) {
+        _display = d;
+        return;
+    }
+    if (d.title != _display.title) {
+        glfwSetWindowTitle(_window, d.title.c_str());
+    }
+    if (d.resizable != _display.resizable) {
+        glfwSetWindowAttrib(_window, GLFW_RESIZABLE, d.resizable ? GLFW_TRUE : GLFW_FALSE);
+    }
+    if (d.vsync != _display.vsync) {
+        if (d.vsync) {
+            _resetFlags |= BGFX_RESET_VSYNC;
+        } else {
+            _resetFlags &= ~static_cast<uint32_t>(BGFX_RESET_VSYNC);
+        }
+        if (_bgfxInitialized) {
+            bgfx::reset(_resetFlags, &_swapChain);
+            bgfx::setViewRect(0, 0, 0, static_cast<uint16_t>(_width), static_cast<uint16_t>(_height));
+            bgfx::setViewMode(0, bgfx::ViewMode::Sequential);
+        }
+    }
+
+    const bool sizeChanged = d.width != _display.width || d.height != _display.height;
+    const bool modeChanged =
+        d.fullscreen != _display.fullscreen ||
+        (d.fullscreen && (d.monitorIndex != _display.monitorIndex || sizeChanged)) ||
+        (!d.fullscreen && sizeChanged);
+    if (modeChanged) {
+        if (d.fullscreen) {
+            if (!_display.fullscreen) {
+                getWindowPos(_window, _windowedX, _windowedY);
+            }
+            if (GLFWmonitor* monitor = pickMonitor(d.monitorIndex)) {
+                const GLFWvidmode* mode = glfwGetVideoMode(monitor);
+                const int w = d.width != 0 ? static_cast<int>(d.width) : (mode ? mode->width : 1920);
+                const int h = d.height != 0 ? static_cast<int>(d.height) : (mode ? mode->height : 1080);
+                glfwSetWindowMonitor(_window, monitor, 0, 0, w, h, mode ? mode->refreshRate : GLFW_DONT_CARE);
+            }
+        } else {
+            const int w = d.width != 0 ? static_cast<int>(d.width) : 1920;
+            const int h = d.height != 0 ? static_cast<int>(d.height) : 1080;
+            if (_display.fullscreen) {
+                glfwSetWindowMonitor(_window, nullptr, _windowedX, _windowedY, w, h, GLFW_DONT_CARE);
+            } else {
+                glfwSetWindowSize(_window, w, h);
+            }
+        }
+    }
+    _display = d;
+    // The new framebuffer size is picked up by handleResizeIfNeeded().
 }
 
 void BgfxContext::reconfigure(uint32_t msaaSamples, bool anisotropicFiltering) {

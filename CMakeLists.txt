@@ -283,6 +283,9 @@ if(CESIUM_BGFX_BUILD_TESTS)
         CesiumImage
         glfw
     )
+    add_executable(runtime-settings-test tests/runtime_settings_test.cpp)
+    target_link_libraries(runtime-settings-test PRIVATE ${CESIUM_BGFX_TEST_TARGET} CesiumCurl CesiumImage glfw)
+
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(cesium-bgfx-viewer PRIVATE -Wall -Wextra)
     elseif(MSVC)

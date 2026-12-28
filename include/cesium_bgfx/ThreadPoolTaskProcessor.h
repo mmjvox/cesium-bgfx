@@ -23,14 +23,23 @@ public:
 
     void startTask(std::function<void()> f) override;
 
+    // Grows or shrinks the pool while it runs. Shrinking lets running tasks
+    // finish; the surplus workers exit when they next become idle.
+    // 0 = automatic (cores - 1, at least 2). Call from one thread at a time.
+    void setThreadCount(uint32_t numThreads);
+    uint32_t getThreadCount() const;
+
 private:
     void workerLoop();
 
     std::vector<std::thread> _workers;
+    static uint32_t resolveCount(uint32_t requested);
     std::queue<std::function<void()>> _tasks;
-    std::mutex _mutex;
+    mutable std::mutex _mutex;
     std::condition_variable _cv;
     bool _stop = false;
+    uint32_t _target = 0;  // desired number of live workers
+    uint32_t _live = 0;    // workers that have not been told to exit
 };
 
 } // namespace cesium_bgfx

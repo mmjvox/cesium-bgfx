@@ -67,14 +67,23 @@ void GlobeCamera::setTarget(
     _initHeadingDeg = headingDeg;
     _initPitchDeg = pitchDeg;
 
-    _targetLonRad = wrapLongitude(longitudeDeg * kDegToRad);
-    _targetLatRad = std::clamp(latitudeDeg * kDegToRad, -kMaxLatRad, kMaxLatRad);
-    _targetHeight = targetHeightMeters;
-    _distanceMeters = std::clamp(distanceMeters, kMinDistanceMeters, kMaxDistanceMeters);
-    _headingRad = headingDeg * kDegToRad;
-    _pitchRad = std::clamp(pitchDeg * kDegToRad, kMinPitchRad, kMaxPitchRad);
+    setView({longitudeDeg, latitudeDeg, targetHeightMeters, distanceMeters, headingDeg, pitchDeg});
+}
+
+void GlobeCamera::setView(const View& view) {
+    _targetLonRad = wrapLongitude(view.longitudeDeg * kDegToRad);
+    _targetLatRad = std::clamp(view.latitudeDeg * kDegToRad, -kMaxLatRad, kMaxLatRad);
+    _targetHeight = view.targetHeightMeters;
+    _distanceMeters = std::clamp(view.distanceMeters, kMinDistanceMeters, kMaxDistanceMeters);
+    _headingRad = view.headingDeg * kDegToRad;
+    _pitchRad = std::clamp(view.pitchDeg * kDegToRad, kMinPitchRad, kMaxPitchRad);
 
     recomputePose();
+}
+
+GlobeCamera::View GlobeCamera::getView() const noexcept {
+    return {_targetLonRad * kRadToDeg, _targetLatRad * kRadToDeg, _targetHeight,
+            _distanceMeters,           _headingRad * kRadToDeg,   _pitchRad * kRadToDeg};
 }
 
 void GlobeCamera::attachToWindow(GLFWwindow* window) {

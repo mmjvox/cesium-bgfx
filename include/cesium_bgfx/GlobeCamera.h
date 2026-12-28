@@ -25,6 +25,20 @@ public:
         double headingDeg,
         double pitchDeg);
 
+    // A camera pose (target point plus orbit around it).
+    struct View {
+        double longitudeDeg = 0.0;
+        double latitudeDeg = 0.0;
+        double targetHeightMeters = 0.0;
+        double distanceMeters = 0.0;
+        double headingDeg = 0.0;
+        double pitchDeg = 0.0;
+    };
+
+    // Moves the camera without changing the pose the 'R' key resets to.
+    void setView(const View& view);
+    View getView() const noexcept;
+
     void attachToWindow(GLFWwindow* window);
 
     // Process continuous keyboard input and update camera ECEF pose.

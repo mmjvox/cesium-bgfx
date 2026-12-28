@@ -44,8 +44,36 @@ public:
     void requestQuit() noexcept;
 
     bool isInitialized() const noexcept;
-    GlobeViewerConfig& config() noexcept;
     GlobeCamera& camera() noexcept;
+
+    // --- Settings ---------------------------------------------------------
+    // The current settings. After QualityPreset::Auto or hardware.autoTune
+    // this holds the values that were chosen. Read-only: change settings with
+    // the setters below, which apply them immediately. Call them from the
+    // thread that calls renderFrame(), between frames. Before initialize()
+    // they just store the values.
+    //
+    // Each setter changes only what differs from the current settings:
+    //   lighting, camera view, FPS cap ... applied at once
+    //   quality: screen-space error, descendant limit ... on the live tileset
+    //            MSAA, anisotropy, vsync, fullscreen, size, title ... on the live window
+    //            overlay detail ... overlay is re-created
+    //   hardware: threads, tile loads, cache budget ... on the live pools
+    //             disk cache ... tileset is re-created (tiles reload from the cache)
+    //             renderer / GPU ... graphics are restarted (new window)
+    //   source: tileset or overlay ... tileset / overlay is re-created
+    // Return false only if restarting the graphics failed; the viewer is then
+    // closed.
+    const GlobeViewerConfig& config() const noexcept;
+    bool setConfig(const GlobeViewerConfig& config);
+    bool setQuality(const QualitySettings& quality);
+    bool setQualityPreset(QualityPreset preset);
+    bool setHardware(const HardwareSettings& hardware);
+    bool setDisplay(const DisplaySettings& display);
+    bool setSource(const DataSourceSettings& source);
+    bool setLighting(const LightingSettings& lighting);
+    // Arms (or, with an empty path, cancels) a screenshot-and-exit.
+    bool setScreenshot(const ScreenshotSettings& screenshot);
 
 private:
     struct Impl;

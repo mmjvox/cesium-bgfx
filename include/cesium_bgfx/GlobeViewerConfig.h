@@ -28,6 +28,8 @@ enum class QualityPreset {
 // screen-space error is adapted: it can change every frame at no cost, unlike
 // MSAA, which needs a swap chain reset.
 struct AdaptiveQualitySettings {
+    bool operator==(const AdaptiveQualitySettings&) const = default;
+
     bool enabled = false;
     // Frame rate to hold. 0 = the monitor's refresh rate, clamped to 30-144.
     double targetFps = 0.0;
@@ -37,6 +39,8 @@ struct AdaptiveQualitySettings {
 };
 
 struct CESIUM_BGFX_API QualitySettings {
+    bool operator==(const QualitySettings&) const = default;
+
     // Screen-space error in pixels that triggers refinement. Lower = sharper,
     // more data. cesium-native and CesiumJS default to 16.
     double maximumScreenSpaceError = 8.0;
@@ -69,6 +73,8 @@ struct CESIUM_BGFX_API QualitySettings {
 // Hardware: how much CPU, memory, disk and which GPU the library may use.
 // ---------------------------------------------------------------------------
 struct DiskCacheSettings {
+    bool operator==(const DiskCacheSettings&) const = default;
+
     bool enabled = false;
     // SQLite database file. Empty = "<system temp dir>/cesium-bgfx-cache.db".
     std::string path{};
@@ -77,6 +83,8 @@ struct DiskCacheSettings {
 };
 
 struct HardwareSettings {
+    bool operator==(const HardwareSettings&) const = default;
+
     // --- CPU ---
     // Worker threads for decoding and parsing. 0 = auto (cores - 1, min 2).
     uint32_t workerThreads = 0;
@@ -108,6 +116,8 @@ struct HardwareSettings {
 // Display: window / screen target.
 // ---------------------------------------------------------------------------
 struct DisplaySettings {
+    bool operator==(const DisplaySettings&) const = default;
+
     std::string title = "cesium-bgfx";
 
     // Window size in screen coordinates. In fullscreen this is the requested
@@ -129,6 +139,8 @@ struct DisplaySettings {
 // Content
 // ---------------------------------------------------------------------------
 struct DataSourceSettings {
+    bool operator==(const DataSourceSettings&) const = default;
+
     // If tilesetUrl is non-empty, load directly from URL (HTTP/HTTPS or file://).
     // Otherwise, load from Cesium ion using ionAssetId + ionAccessToken.
     std::string tilesetUrl{};
@@ -142,6 +154,8 @@ struct DataSourceSettings {
 };
 
 struct LightingSettings {
+    bool operator==(const LightingSettings&) const = default;
+
     // Sun direction in the camera's local ENU frame, degrees.
     double sunAzimuthDeg = 135.0; // SE
     double sunElevationDeg = 42.0;
@@ -151,6 +165,8 @@ struct LightingSettings {
 };
 
 struct CameraSettings {
+    bool operator==(const CameraSettings&) const = default;
+
     // Initial target (WGS84 degrees and meters) and view.
     double longitudeDeg = -122.4194; // San Francisco
     double latitudeDeg = 37.7749;
@@ -161,6 +177,8 @@ struct CameraSettings {
 };
 
 struct ScreenshotSettings {
+    bool operator==(const ScreenshotSettings&) const = default;
+
     // If set, write a PNG once all visible tiles have loaded, then exit. Used
     // for reproducible quality comparisons.
     std::string path{};
@@ -179,8 +197,14 @@ struct GlobeViewerConfig {
     CameraSettings camera{};
     ScreenshotSettings screenshot{};
 
+    // Keys that change settings at run time: F fullscreen, V vsync, C disk
+    // cache, 0-4 quality (0 = Auto, 1-4 = Low..Ultra).
+    bool runtimeHotkeys = true;
+
     // Install SIGINT / SIGTERM handlers that make GlobeViewer exit cleanly.
     bool handleQuitSignals = false;
+
+    bool operator==(const GlobeViewerConfig&) const = default;
 
     // Replaces `quality` with a preset (and returns *this for chaining).
     // QualityPreset::Auto also turns on hardware.autoTune.
