@@ -1,4 +1,4 @@
-$input v_worldPos, v_normal, v_tangent, v_texcoord0, v_overlayUv, v_color0
+$input v_worldPos, v_normal, v_tangent, v_texcoord0, v_overlayUv, v_color0, v_uvSet1
 
 #include <bgfx_shader.sh>
 
@@ -8,9 +8,10 @@ SAMPLER2D(s_texNormal, 2);
 SAMPLER2D(s_texEmissive, 3);
 SAMPLER2D(s_texOverlay0, 4);
 SAMPLER2D(s_texOverlay1, 5);
+SAMPLER2D(s_texOcclusion, 6);
 
 uniform vec4 u_baseColorFactor;
-uniform vec4 u_pbrFactors;         // x = metallic, y = roughness, z = normalScale, w = hasNormalMap (>0.5)
+uniform vec4 u_pbrFactors;         // x = metallic, y = roughness, z = normalScale, w = normal map mode (0 = none, 1 = vertex tangents, 2 = screen-space derivative frame)
 uniform vec4 u_emissiveFactor;     // xyz = emissive factor, w = unused
 uniform vec4 u_materialFlags;      // x = alphaCutoff (<0 = no mask), y = unlit (>0.5), z = blend (>0.5)
 uniform vec4 u_sunDirIntensity;    // xyz = world/ECEF-relative normalized sun dir, w = sun intensity
@@ -18,6 +19,8 @@ uniform vec4 u_sunColorAmbient;    // xyz = sun color, w = hemispheric ambient s
 uniform vec4 u_overlay0Transform;  // xy = translation, zw = scale
 uniform vec4 u_overlay1Transform;  // xy = translation, zw = scale
 uniform vec4 u_overlayFlags;       // x = overlay0 alpha (0=off), y = overlay1 alpha (0=off), z = camAltitude, w = fogDensity
+uniform vec4 u_uvSets;            // which UV set (0 = TEXCOORD slot 0, 1 = slot 1) each texture uses: x base color, y metallic-roughness, z normal, w occlusion
+uniform vec4 u_uvSets2;           // x = emissive UV set, y = occlusion strength, z = hasOcclusion (>0.5)
 uniform vec4 u_cameraUp;           // xyz = camera/local up direction in ECEF, w = unused
 
 const float PI = 3.14159265359;
@@ -87,9 +90,26 @@ vec3 applyHaze(vec3 color, float dist)
     return mix(color, horizonColor, clamp(fogFactor, 0.0, 0.85));
 }
 
+vec2 selectUv(float set, vec2 uv0, vec2 uv1)
+{
+    return set > 0.5 ? uv1 : uv0;
+}
+
 void main()
 {
-    vec4 texBase = texture2D(s_texColor, v_texcoord0);
+    vec2 uvBase = selectUv(u_uvSets.x, v_texcoord0, v_uvSet1);
+    vec2 uvMR   = selectUv(u_uvSets.y, v_texcoord0, v_uvSet1);
+    vec2 uvNorm = selectUv(u_uvSets.z, v_texcoord0, v_uvSet1);
+    vec2 uvOcc  = selectUv(u_uvSets.w, v_texcoord0, v_uvSet1);
+    vec2 uvEmis = selectUv(u_uvSets2.x, v_texcoord0, v_uvSet1);
+
+    // Screen-space derivatives must be taken before any divergent control flow.
+    vec3 dPosDx = dFdx(v_worldPos);
+    vec3 dPosDy = dFdy(v_worldPos);
+    vec2 dUvDx  = dFdx(uvNorm);
+    vec2 dUvDy  = dFdy(uvNorm);
+
+    vec4 texBase = texture2D(s_texColor, uvBase);
     vec4 baseColor = vec4(srgbToLinear(texBase.rgb), texBase.a) * u_baseColorFactor * v_color0;
 
     if (u_materialFlags.x >= 0.0 && baseColor.a < u_materialFlags.x) {
@@ -119,19 +139,37 @@ void main()
     }
 
     // Metallic-Roughness (glTF stores roughness in G, metallic in B)
-    vec4 mrSample = texture2D(s_texMetallicRoughness, v_texcoord0);
+    vec4 mrSample = texture2D(s_texMetallicRoughness, uvMR);
     float metallic  = clamp(u_pbrFactors.x * mrSample.b, 0.0, 1.0);
     float roughness = clamp(u_pbrFactors.y * mrSample.g, 0.04, 1.0);
 
     // Normal mapping (optional)
     vec3 N = normalize(v_normal);
     if (u_pbrFactors.w > 0.5) {
-        vec3 T = normalize(v_tangent.xyz);
-        T = normalize(T - dot(T, N) * N);
-        vec3 B = cross(N, T) * v_tangent.w;
-        vec3 nSample = texture2D(s_texNormal, v_texcoord0).xyz * 2.0 - 1.0;
-        nSample.xy *= u_pbrFactors.z;
-        N = normalize(T * nSample.x + B * nSample.y + N * nSample.z);
+        vec3 T = vec3(0.0, 0.0, 0.0);
+        vec3 B = vec3(0.0, 0.0, 0.0);
+        bool frameOk = true;
+        if (u_pbrFactors.w < 1.5) {
+            // Tangent from the TANGENT vertex attribute.
+            T = normalize(v_tangent.xyz);
+            T = normalize(T - dot(T, N) * N);
+            B = cross(N, T) * v_tangent.w;
+        } else {
+            // No tangents: cotangent frame from position and UV derivatives.
+            float det = dUvDx.x * dUvDy.y - dUvDy.x * dUvDx.y;
+            if (abs(det) > 1e-20) {
+                vec3 Tt = (dPosDx * dUvDy.y - dPosDy * dUvDx.y) / det;
+                T = normalize(Tt - dot(Tt, N) * N);
+                B = cross(N, T);
+            } else {
+                frameOk = false;
+            }
+        }
+        if (frameOk) {
+            vec3 nSample = texture2D(s_texNormal, uvNorm).xyz * 2.0 - 1.0;
+            nSample.xy *= u_pbrFactors.z;
+            N = normalize(T * nSample.x + B * nSample.y + N * nSample.z);
+        }
     }
 
     // View vector in RTE space (camera is at origin 0,0,0)
@@ -159,10 +197,14 @@ void main()
     float hemi = 0.5 + 0.5 * dot(N, upDir);
     vec3 skyAmb    = vec3(0.32, 0.44, 0.62);
     vec3 groundAmb = vec3(0.14, 0.13, 0.12);
-    vec3 ambient   = mix(groundAmb, skyAmb, hemi) * baseColor.rgb * u_sunColorAmbient.w * (1.0 - 0.5 * metallic);
+    float occlusion = 1.0;
+    if (u_uvSets2.z > 0.5) {
+        occlusion = 1.0 + u_uvSets2.y * (texture2D(s_texOcclusion, uvOcc).r - 1.0);
+    }
+    vec3 ambient   = mix(groundAmb, skyAmb, hemi) * baseColor.rgb * u_sunColorAmbient.w * (1.0 - 0.5 * metallic) * occlusion;
 
     // Emissive
-    vec3 emissive = srgbToLinear(texture2D(s_texEmissive, v_texcoord0).rgb) * u_emissiveFactor.rgb;
+    vec3 emissive = srgbToLinear(texture2D(s_texEmissive, uvEmis).rgb) * u_emissiveFactor.rgb;
 
     vec3 color = ambient + Lo + emissive;
 

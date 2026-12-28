@@ -404,20 +404,49 @@ glm::mat4 GlobeCamera::getViewMatrixRte() const noexcept {
     return glm::mat4(viewRte);
 }
 
+glm::dmat4 GlobeCamera::makePerspective(
+    double verticalFovRad,
+    double aspect,
+    double nearPlane,
+    double farPlane,
+    bool homogeneousDepth,
+    bool reversedZ) noexcept {
+    const double f = 1.0 / std::tan(verticalFovRad * 0.5);
+    const double range = farPlane - nearPlane;
+
+    // Clip z = a * viewZ + b with clip w = -viewZ, so NDC depth = -a - b / viewZ.
+    double a;
+    double b;
+    if (!reversedZ) {
+        // near -> lo, far -> hi, where [lo, hi] is the NDC depth range.
+        a = homogeneousDepth ? -(farPlane + nearPlane) / range : -farPlane / range;
+        b = homogeneousDepth ? -2.0 * farPlane * nearPlane / range : -farPlane * nearPlane / range;
+    } else {
+        // near -> hi, far -> lo.
+        a = homogeneousDepth ? (farPlane + nearPlane) / range : nearPlane / range;
+        b = homogeneousDepth ? 2.0 * farPlane * nearPlane / range : farPlane * nearPlane / range;
+    }
+
+    glm::dmat4 m(0.0);
+    m[0][0] = f / aspect;
+    m[1][1] = f;
+    m[2][2] = a;
+    m[2][3] = -1.0;
+    m[3][2] = b;
+    return m;
+}
+
 glm::mat4 GlobeCamera::getProjectionMatrix(
     uint32_t viewportWidth,
     uint32_t viewportHeight,
-    bool homogeneousDepth) const noexcept {
+    bool homogeneousDepth,
+    bool reversedZ) const noexcept {
     const double aspect =
         (viewportHeight > 0)
             ? (static_cast<double>(viewportWidth) / static_cast<double>(viewportHeight))
             : 1.0;
 
-    const glm::dmat4 proj = homogeneousDepth
-        ? glm::perspectiveRH_NO(_verticalFovRad, aspect, _nearPlane, _farPlane)
-        : glm::perspectiveRH_ZO(_verticalFovRad, aspect, _nearPlane, _farPlane);
-
-    return glm::mat4(proj);
+    return glm::mat4(makePerspective(_verticalFovRad, aspect, _nearPlane, _farPlane, homogeneousDepth, reversedZ));
 }
 
 Cesium3DTilesSelection::ViewState GlobeCamera::createCesiumViewState(

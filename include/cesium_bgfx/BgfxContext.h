@@ -43,6 +43,25 @@ public:
     // Effective MSAA sample count of the back buffer (1 = off).
     uint32_t getMsaaSamples() const noexcept { return _msaaSamples; }
 
+    // Depth format of the back buffer: D32F when the backend and GPU support it
+    // (then depth is reversed), else D24S8.
+    bgfx::TextureFormat::Enum getDepthFormat() const noexcept { return _swapChain.formatDepthStencil; }
+    // True when depth is reversed: the projection maps near -> 1 and far -> 0
+    // (see GlobeCamera::getProjectionMatrix), depth is cleared to 0 and the
+    // depth test passes on greater values.
+    bool isReversedZ() const noexcept { return _reversedZ; }
+    // Depth test state flag for the active depth convention: "closer wins".
+    // `inclusive` also passes equal depth (LEQUAL / GEQUAL).
+    uint64_t depthTestState(bool inclusive = false) const noexcept {
+        return depthTestStateFor(_reversedZ, inclusive);
+    }
+    static constexpr uint64_t depthTestStateFor(bool reversedZ, bool inclusive = false) noexcept {
+        return reversedZ ? (inclusive ? BGFX_STATE_DEPTH_TEST_GEQUAL : BGFX_STATE_DEPTH_TEST_GREATER)
+                         : (inclusive ? BGFX_STATE_DEPTH_TEST_LEQUAL : BGFX_STATE_DEPTH_TEST_LESS);
+    }
+    // Value the depth buffer is cleared to ("infinitely far").
+    static constexpr float clearDepthFor(bool reversedZ) noexcept { return reversedZ ? 0.0f : 1.0f; }
+
     // Directory holding the compiled shaders (one subdirectory per backend:
     // glsl, spirv, dx11, metal). Defaults to the directory the library was
     // built with; call before loadProgram() to relocate the shaders.
@@ -56,6 +75,7 @@ public:
         const std::string& fsName) const;
 
 private:
+    void applyViewClear();
     bgfx::ShaderHandle loadShader(const std::string& filePath) const;
     std::string getShaderSubdir() const;
 
@@ -69,6 +89,7 @@ private:
     uint32_t _resetFlags = 0;
     uint32_t _msaaSamples = 1;
     bgfx::SwapChain _swapChain{};
+    bool _reversedZ = false;
     bool _bgfxInitialized = false;
 };
 

@@ -181,6 +181,9 @@ struct GlobeViewer::Impl {
     bgfx::UniformHandle uTexMR           = BGFX_INVALID_HANDLE;
     bgfx::UniformHandle uTexNorm         = BGFX_INVALID_HANDLE;
     bgfx::UniformHandle uTexEmis         = BGFX_INVALID_HANDLE;
+    bgfx::UniformHandle uTexOcc          = BGFX_INVALID_HANDLE;
+    bgfx::UniformHandle uUvSets          = BGFX_INVALID_HANDLE;
+    bgfx::UniformHandle uUvSets2         = BGFX_INVALID_HANDLE;
     bgfx::UniformHandle uTexOv0          = BGFX_INVALID_HANDLE;
     bgfx::UniformHandle uTexOv1          = BGFX_INVALID_HANDLE;
     bgfx::UniformHandle uBaseColorFactor = BGFX_INVALID_HANDLE;
@@ -580,6 +583,9 @@ bool GlobeViewer::Impl::initialize() {
     uTexMR    = bgfx::createUniform("s_texMetallicRoughness", bgfx::UniformType::Sampler);
     uTexNorm  = bgfx::createUniform("s_texNormal", bgfx::UniformType::Sampler);
     uTexEmis  = bgfx::createUniform("s_texEmissive", bgfx::UniformType::Sampler);
+    uTexOcc   = bgfx::createUniform("s_texOcclusion", bgfx::UniformType::Sampler);
+    uUvSets   = bgfx::createUniform("u_uvSets", bgfx::UniformType::Vec4);
+    uUvSets2  = bgfx::createUniform("u_uvSets2", bgfx::UniformType::Vec4);
     uTexOv0   = bgfx::createUniform("s_texOverlay0", bgfx::UniformType::Sampler);
     uTexOv1   = bgfx::createUniform("s_texOverlay1", bgfx::UniformType::Sampler);
 
@@ -823,7 +829,7 @@ bool GlobeViewer::Impl::renderFrame() {
 
     // Set RTE view (eye at origin) and altitude-adaptive perspective projection.
     const glm::mat4 viewRte = camera.getViewMatrixRte();
-    const glm::mat4 proj    = camera.getProjectionMatrix(width, height, homogeneousDepth);
+    const glm::mat4 proj    = camera.getProjectionMatrix(width, height, homogeneousDepth, bgfxContext.isReversedZ());
     for (const bgfx::ViewId view : {kMainView, kBlendView, kVectorView}) {
         bgfx::setViewTransform(view, glm::value_ptr(viewRte), glm::value_ptr(proj));
         bgfx::setViewRect(view, 0, 0, static_cast<uint16_t>(width), static_cast<uint16_t>(height));
@@ -878,9 +884,17 @@ bool GlobeViewer::Impl::renderFrame() {
             bgfx::setTexture(3, uTexEmis, resolveTex(prim.emissiveTexIndex, whiteTex));
             bgfx::setTexture(4, uTexOv0, ov0.active ? ov0.texture : whiteTex);
             bgfx::setTexture(5, uTexOv1, ov1.active ? ov1.texture : whiteTex);
+            bgfx::setTexture(6, uTexOcc, resolveTex(prim.occlusionTexIndex, whiteTex));
 
-            const glm::vec4 pbrFactors(prim.metallicFactor, prim.roughnessFactor, prim.normalScale,
-                                       (prim.normalTexIndex >= 0) ? 1.0f : 0.0f);
+            // 0 = no normal map, 1 = vertex tangents, 2 = derivative-based frame.
+            const float normalMode = (prim.normalTexIndex < 0) ? 0.0f : (prim.hasTangents ? 1.0f : 2.0f);
+            const glm::vec4 pbrFactors(prim.metallicFactor, prim.roughnessFactor, prim.normalScale, normalMode);
+            const glm::vec4 uvSets(prim.baseColorUvSet, prim.metallicRoughnessUvSet, prim.normalUvSet,
+                                   prim.occlusionUvSet);
+            const glm::vec4 uvSets2(prim.emissiveUvSet, prim.occlusionStrength,
+                                    (prim.occlusionTexIndex >= 0) ? 1.0f : 0.0f, 0.0f);
+            bgfx::setUniform(uUvSets, glm::value_ptr(uvSets));
+            bgfx::setUniform(uUvSets2, glm::value_ptr(uvSets2));
             const glm::vec4 emissiveFactor(prim.emissiveFactor, 0.0f);
 
             bgfx::setUniform(uBaseColorFactor, glm::value_ptr(prim.baseColorFactor));
@@ -898,10 +912,24 @@ bool GlobeViewer::Impl::renderFrame() {
             bgfx::setUniform(uMaterialFlags, glm::value_ptr(materialFlags));
 
             uint64_t state =
-                BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | BGFX_STATE_DEPTH_TEST_LESS | BGFX_STATE_MSAA;
+                BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | bgfxContext.depthTestState() | BGFX_STATE_MSAA;
             state |= prim.alphaBlend ? BGFX_STATE_BLEND_ALPHA : BGFX_STATE_WRITE_Z;
 
-            if (!prim.doubleSided) {
+            switch (prim.topology) {
+                case PrimitiveTopology::LineList:
+                    state |= BGFX_STATE_PT_LINES;
+                    break;
+                case PrimitiveTopology::LineStrip:
+                    state |= BGFX_STATE_PT_LINESTRIP;
+                    break;
+                case PrimitiveTopology::PointList:
+                    state |= BGFX_STATE_PT_POINTS;
+                    break;
+                case PrimitiveTopology::TriangleList:
+                    break;
+            }
+
+            if (!prim.doubleSided && prim.topology == PrimitiveTopology::TriangleList) {
                 const double det = glm::determinant(glm::dmat3(prim.modelToEcef));
                 state |= (det < 0.0) ? BGFX_STATE_CULL_CCW : BGFX_STATE_CULL_CW;
             }
@@ -1183,6 +1211,9 @@ void GlobeViewer::Impl::shutdown() {
         }
     };
     destroyUniform(uMaterialFlags);
+    destroyUniform(uUvSets2);
+    destroyUniform(uUvSets);
+    destroyUniform(uTexOcc);
     destroyUniform(uCameraUp);
     destroyUniform(uOverlayFlags);
     destroyUniform(uOv1Transform);

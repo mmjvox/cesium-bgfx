@@ -1185,7 +1185,7 @@ void EntityRenderer::render(bgfx::ViewId view, const GlobeCamera& camera, uint32
                 }
             }
             bgfx::setTexture(0, s.uTex, texture);
-            bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | BGFX_STATE_DEPTH_TEST_LEQUAL |
+            bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | s.context->depthTestState(true) |
                            BGFX_STATE_BLEND_ALPHA | BGFX_STATE_MSAA);
             bgfx::submit(view, s.program);
             ++s.stats.drawCalls;

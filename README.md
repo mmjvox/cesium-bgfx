@@ -337,7 +337,13 @@ on its own, from any windowing system, through its `on*()` event functions
 - Grabbing and zooming toward a pixel use the ellipsoid raised to the surface
   height near the view centre, so on steep terrain the grabbed point can drift
   slightly from the cursor. Collision detection only knows the loaded tiles.
-- Only triangle-list primitives are drawn.
+- Depth: on Vulkan, Direct3D and Metal the back buffer is `D32F` with reversed-Z
+  (near maps to 1, depth clears to 0, `GEQUAL` test), falling back to `D24S8`
+  and the conventional mapping when the GPU lacks it or it would cost MSAA
+  samples. On OpenGL the window system owns the depth buffer, so `D24S8` is used.
+- Triangle strips and fans, line loops are converted to lists/strips when a tile
+  is prepared. Line and point primitives are drawn unlit, one pixel wide (bgfx has
+  no point size or line width) and cannot be picked.
 - Vector data: draping samples the rendered tiles instead of rasterizing onto
   them (`CesiumVectorOverlays` is not used: the shaders have two overlay
   slots, and sampling also works for 3D Tiles buildings). Draped polygons and
@@ -348,7 +354,11 @@ on its own, from any windowing system, through its `on*()` event functions
   HTTP); models are read synchronously on the render thread and external
   `.bin` / image files next to a `.gltf` are not resolved; KML `Folder`
   visibility and CZML `orientation` are not applied.
-- All textures of a material use the base color texture's UV set.
-- Normal maps are ignored on meshes without tangents.
-- Picking tests every triangle of the visible tiles and reads feature IDs from
-  vertex attributes only (not feature ID textures).
+- Each material texture honours its own `texCoord`, but a primitive carries only
+  two distinct UV sets for its material textures (a third shares the first slot,
+  with a warning). `KHR_texture_transform` is not applied.
+- Normal maps on meshes without tangents use screen-space derivative tangent
+  frames in the fragment shader (no MikkTSpace tangents are generated).
+- Picking tests every triangle of the visible tiles. Feature IDs come from the
+  first `EXT_mesh_features` set, as a vertex attribute or a feature ID texture
+  (8-bit, nearest sampling, up to four channels).

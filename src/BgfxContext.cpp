@@ -88,6 +88,23 @@ uint32_t pickMsaaSamples(uint32_t requested, bgfx::TextureFormat::Enum depthForm
     return 1;
 }
 
+// Whether the back buffer can use a 32-bit float depth buffer on the active
+// backend. OpenGL is excluded: its default framebuffer is created by the window
+// system, so bgfx cannot ask for a float depth buffer there.
+bool supportsFloatDepth() {
+    switch (bgfx::getRendererType()) {
+        case bgfx::RendererType::Vulkan:
+        case bgfx::RendererType::Direct3D11:
+        case bgfx::RendererType::Direct3D12:
+        case bgfx::RendererType::Metal:
+            break;
+        default:
+            return false;
+    }
+    const bgfx::Caps* caps = bgfx::getCaps();
+    return (caps->formats[bgfx::TextureFormat::D32F] & BGFX_CAPS_FORMAT_TEXTURE_FRAMEBUFFER) != 0;
+}
+
 } // namespace
 
 BgfxContext::BgfxContext() : _shaderDirectory(CESIUM_BGFX_DEFAULT_SHADER_DIR) {}
@@ -130,7 +147,8 @@ bool BgfxContext::init(const GlobeViewerConfig& config, Window& window) {
     _swapChain.width = _width;
     _swapChain.height = _height;
     // A default-constructed SwapChain has no depth buffer, which silently turns
-    // every depth test off. Ask for one explicitly.
+    // every depth test off. Ask for one explicitly. D24S8 works everywhere; it is
+    // upgraded to D32F below, once the device capabilities are known.
     _swapChain.formatDepthStencil = bgfx::TextureFormat::D24S8;
     // Start at 4x, which every supported backend handles; raised after init
     // once the device capabilities are known.
@@ -158,31 +176,43 @@ bool BgfxContext::init(const GlobeViewerConfig& config, Window& window) {
 
     _bgfxInitialized = true;
 
-    const uint32_t bestMsaa = pickMsaaSamples(msaaSamples, _swapChain.formatDepthStencil);
-    if (bestMsaa != _msaaSamples) {
+    // Reversed-Z with a float depth buffer, unless that would cost MSAA samples.
+    uint32_t bestMsaa = pickMsaaSamples(msaaSamples, bgfx::TextureFormat::D24S8);
+    _reversedZ = false;
+    if (supportsFloatDepth() && pickMsaaSamples(msaaSamples, bgfx::TextureFormat::D32F) >= bestMsaa) {
+        _swapChain.formatDepthStencil = bgfx::TextureFormat::D32F;
+        bestMsaa = pickMsaaSamples(msaaSamples, bgfx::TextureFormat::D32F);
+        _reversedZ = true;
+    }
+    if (bestMsaa != _msaaSamples || _reversedZ) {
         _msaaSamples = bestMsaa;
         _swapChain.flags = msaaSwapChainFlag(_msaaSamples);
         bgfx::reset(_resetFlags, &_swapChain);
     }
 
     bgfx::setDebug(BGFX_DEBUG_TEXT);
-    bgfx::setViewClear(
-        0,
-        BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH,
-        0x0b1020ff, // Deep space blue-black
-        1.0f,
-        0);
+    applyViewClear();
     bgfx::setViewRect(0, 0, 0, static_cast<uint16_t>(_width), static_cast<uint16_t>(_height));
     bgfx::setViewMode(0, bgfx::ViewMode::Sequential);
 
     std::printf(
-        "Initialized bgfx renderer: %s (%ux%u, %ux MSAA, max anisotropy)\n",
+        "Initialized bgfx renderer: %s (%ux%u, %ux MSAA, max anisotropy, %s depth)\n",
         bgfx::getRendererName(bgfx::getRendererType()),
         _width,
         _height,
-        _msaaSamples);
+        _msaaSamples,
+        _reversedZ ? "reversed-Z D32F" : "D24S8");
 
     return true;
+}
+
+void BgfxContext::applyViewClear() {
+    bgfx::setViewClear(
+        0,
+        BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH,
+        0x0b1020ff, // Deep space blue-black
+        clearDepthFor(_reversedZ),
+        0);
 }
 
 void BgfxContext::shutdown() {

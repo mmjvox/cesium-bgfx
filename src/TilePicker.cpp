@@ -170,7 +170,7 @@ TileHit raycastTiles(
                     best.position = worldHit;
                     best.pTile = pTile.get();
                     best.propertyTable = pickData.propertyTableIndex;
-                    best.featureId = i0 < pickData.featureIds.size() ? pickData.featureIds[i0] : -1;
+                    best.featureId = TilePicker::featureIdAt(pickData, i0, i1, i2, TilePicker::barycentric(*localHit, v0, v1, v2));
                 }
             }
         }
@@ -179,6 +179,46 @@ TileHit raycastTiles(
 }
 
 } // namespace
+
+glm::dvec3 TilePicker::barycentric(
+    const glm::dvec3& p,
+    const glm::dvec3& a,
+    const glm::dvec3& b,
+    const glm::dvec3& c) noexcept {
+    const glm::dvec3 v0 = b - a;
+    const glm::dvec3 v1 = c - a;
+    const glm::dvec3 v2 = p - a;
+    const double d00 = glm::dot(v0, v0);
+    const double d01 = glm::dot(v0, v1);
+    const double d11 = glm::dot(v1, v1);
+    const double d20 = glm::dot(v2, v0);
+    const double d21 = glm::dot(v2, v1);
+    const double denom = d00 * d11 - d01 * d01;
+    if (std::abs(denom) < 1e-300) {
+        return glm::dvec3(1.0, 0.0, 0.0);
+    }
+    const double v = (d11 * d20 - d01 * d21) / denom;
+    const double w = (d00 * d21 - d01 * d20) / denom;
+    return glm::dvec3(1.0 - v - w, v, w);
+}
+
+int64_t TilePicker::featureIdAt(
+    const PickingPrimitiveData& picking,
+    uint32_t i0,
+    uint32_t i1,
+    uint32_t i2,
+    const glm::dvec3& bary) noexcept {
+    if (!picking.featureIds.empty()) {
+        return i0 < picking.featureIds.size() ? picking.featureIds[i0] : -1;
+    }
+    const FeatureIdTextureData& tex = picking.featureIdTexture;
+    if (!tex.valid() || i0 >= tex.uvs.size() || i1 >= tex.uvs.size() || i2 >= tex.uvs.size()) {
+        return -1;
+    }
+    const glm::dvec2 uv = glm::dvec2(tex.uvs[i0]) * bary.x + glm::dvec2(tex.uvs[i1]) * bary.y +
+                          glm::dvec2(tex.uvs[i2]) * bary.z;
+    return tex.sample(glm::vec2(uv));
+}
 
 std::optional<double> TilePicker::castRay(
     const glm::dvec3& originEcef,

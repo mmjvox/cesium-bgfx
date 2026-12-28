@@ -25,6 +25,8 @@ struct CESIUM_BGFX_API TileVertex {
     float ou0, ov0;
     float ou1, ov1;
     uint32_t abgr;
+    // Second material UV set (see BgfxPrimitiveRenderResource::*UvSet).
+    float u1, v1;
 
     static bgfx::VertexLayout getLayout();
 };
@@ -36,12 +38,54 @@ struct AttachedRasterOverlay {
     bool active = false;
 };
 
+// How a primitive's index (or vertex) stream is drawn. glTF triangle strips and
+// fans and line loops are converted to these when the tile is prepared.
+enum class PrimitiveTopology : uint8_t {
+    TriangleList,
+    LineList,
+    LineStrip,
+    PointList,
+};
+
+// CPU-side copy of an EXT_mesh_features feature ID texture (`featureId.texture`),
+// reduced to the channels it reads. Kept because the decoded glTF image is
+// released once it is uploaded to the GPU.
+struct CESIUM_BGFX_API FeatureIdTextureData {
+    enum class Wrap : uint8_t { Repeat, ClampToEdge, MirroredRepeat };
+
+    int32_t width = 0;
+    int32_t height = 0;
+    // Bytes per texel: the number of channels the feature ID is made of (1-4).
+    // The first channel is the least significant byte of the ID.
+    uint8_t channelCount = 0;
+    Wrap wrapS = Wrap::Repeat;
+    Wrap wrapT = Wrap::Repeat;
+    // Feature ID that means "no feature" (EXT_mesh_features nullFeatureId).
+    int64_t nullFeatureId = -1;
+    // width * height * channelCount bytes, top row first.
+    std::vector<uint8_t> texels;
+    // Per-vertex texture coordinates (the feature ID texture's own `texCoord` set).
+    std::vector<glm::vec2> uvs;
+
+    bool valid() const noexcept {
+        return width > 0 && height > 0 && channelCount >= 1 && channelCount <= 4 &&
+               texels.size() == static_cast<size_t>(width) * static_cast<size_t>(height) * channelCount;
+    }
+
+    // Feature ID at a texture coordinate, sampled with nearest filtering and the
+    // sampler's wrap modes. -1 when the texture is invalid or the ID is the null ID.
+    int64_t sample(glm::vec2 uv) const noexcept;
+};
+
 struct PickingPrimitiveData {
-    // Rebased local positions (same origin as vertex buffer) and triangle indices
+    // Rebased local positions (same origin as vertex buffer) and triangle indices.
+    // Empty for line and point primitives, which are not pickable.
     std::vector<glm::vec3> positions;
     std::vector<uint32_t> indices;
-    // Optional per-vertex _FEATURE_ID_0 (empty if not present)
+    // Optional per-vertex _FEATURE_ID_n attribute (empty if not present)
     std::vector<int64_t> featureIds;
+    // Optional feature ID texture, used when `featureIds` is empty.
+    FeatureIdTextureData featureIdTexture;
     int32_t propertyTableIndex = -1;
 };
 
@@ -53,7 +97,22 @@ struct BgfxPrimitiveRenderResource {
     int32_t baseColorTexIndex = -1;
     int32_t metallicRoughnessTexIndex = -1;
     int32_t normalTexIndex = -1;
+    int32_t occlusionTexIndex = -1;
     int32_t emissiveTexIndex = -1;
+
+    // Which of the two vertex UV sets (0: TileVertex::u/v, 1: TileVertex::u1/v1)
+    // each texture samples, taken from the texture's own glTF `texCoord`.
+    uint8_t baseColorUvSet = 0;
+    uint8_t metallicRoughnessUvSet = 0;
+    uint8_t normalUvSet = 0;
+    uint8_t occlusionUvSet = 0;
+    uint8_t emissiveUvSet = 0;
+
+    PrimitiveTopology topology = PrimitiveTopology::TriangleList;
+    // The mesh has a TANGENT attribute. Without one the shader derives the
+    // tangent frame from screen-space derivatives.
+    bool hasTangents = false;
+    float occlusionStrength = 1.0f;
 
     glm::dmat4 modelToEcef{1.0};
     glm::vec4 baseColorFactor{1.0f, 1.0f, 1.0f, 1.0f};

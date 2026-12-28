@@ -127,11 +127,28 @@ public:
     // Pure rotation view matrix (eye at origin) for Relative-to-Eye rendering.
     glm::mat4 getViewMatrixRte() const noexcept;
 
-    // Right-handed perspective projection matching bgfx's clip-space depth convention.
+    // Right-handed perspective projection matching bgfx's clip-space depth
+    // convention. With `reversedZ` the near plane maps to depth 1 and the far
+    // plane to depth 0 (see makePerspective).
     glm::mat4 getProjectionMatrix(
         uint32_t viewportWidth,
         uint32_t viewportHeight,
-        bool homogeneousDepth) const noexcept;
+        bool homogeneousDepth,
+        bool reversedZ = false) const noexcept;
+
+    // Builds a right-handed perspective matrix (eye looks down -Z) in double
+    // precision. `homogeneousDepth` selects the NDC depth range ([-1, 1] for
+    // OpenGL without clip control, else [0, 1]). With `reversedZ` the near plane
+    // maps to the far end of that range and the far plane to the near end, which
+    // together with a float depth buffer, a clear to 0 and a GEQUAL depth test
+    // spreads precision evenly over the whole view distance.
+    static glm::dmat4 makePerspective(
+        double verticalFovRad,
+        double aspect,
+        double nearPlane,
+        double farPlane,
+        bool homogeneousDepth,
+        bool reversedZ) noexcept;
 
     // Build a Cesium ViewState in double precision for Tileset traversal.
     Cesium3DTilesSelection::ViewState createCesiumViewState(

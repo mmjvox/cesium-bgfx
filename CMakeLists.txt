@@ -286,6 +286,16 @@ if(CESIUM_BGFX_BUILD_TESTS)
     target_link_libraries(camera-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})
     add_test(NAME camera COMMAND camera-test)
 
+    # Reversed-Z projection and depth conventions (no GPU).
+    add_executable(reversed-z-test tests/reversed_z_test.cpp)
+    target_link_libraries(reversed-z-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})
+    add_test(NAME reversed_z COMMAND reversed-z-test)
+
+    # Feature ID lookup for picking, incl. feature ID textures (no GPU).
+    add_executable(feature-id-test tests/feature_id_test.cpp)
+    target_link_libraries(feature-id-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})
+    add_test(NAME feature_id COMMAND feature-id-test)
+
     # Vector data: loaders, triangulation, RTE math, entities, picking (no GPU).
     add_executable(vector-test tests/vector_test.cpp)
     target_link_libraries(vector-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})

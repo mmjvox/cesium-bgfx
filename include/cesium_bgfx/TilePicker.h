@@ -6,6 +6,7 @@
 #include <Cesium3DTilesSelection/Tile.h>
 
 #include <glm/vec3.hpp>
+#include <glm/vec2.hpp>
 
 #include <cstdint>
 #include <optional>
@@ -34,8 +35,29 @@ struct PickResult {
     std::vector<std::pair<std::string, std::string>> metadata;
 };
 
+struct PickingPrimitiveData;
+
 class CESIUM_BGFX_API TilePicker {
 public:
+    // Barycentric coordinates (weights of a, b, c) of `p` projected onto the
+    // triangle's plane. Degenerate triangles give (1, 0, 0).
+    static glm::dvec3 barycentric(
+        const glm::dvec3& p,
+        const glm::dvec3& a,
+        const glm::dvec3& b,
+        const glm::dvec3& c) noexcept;
+
+    // Feature ID at a point of triangle (i0, i1, i2) given by its barycentric
+    // weights: from the vertex attribute IDs if the primitive has them (taken
+    // at i0), else from its feature ID texture sampled at the interpolated UV.
+    // -1 if the primitive has neither or the ID is the null feature ID.
+    static int64_t featureIdAt(
+        const PickingPrimitiveData& picking,
+        uint32_t i0,
+        uint32_t i1,
+        uint32_t i2,
+        const glm::dvec3& barycentric) noexcept;
+
     static PickResult pick(
         const GlobeCamera& camera,
         double mouseX,
