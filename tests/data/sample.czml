@@ -1,0 +1,21 @@
+[
+  {"id": "document", "name": "cesium-bgfx CZML sample", "version": "1.0"},
+  {"id": "ballpark", "name": "Oracle Park",
+   "description": "Home of the Giants",
+   "position": {"cartographicDegrees": [-122.3893, 37.7786, 0]},
+   "billboard": {"image": "builtin:circle", "scale": 1.0, "color": {"rgba": [255, 120, 0, 255]}, "verticalOrigin": "CENTER"},
+   "label": {"text": "Oracle Park", "font": "14pt sans-serif", "fillColor": {"rgba": [255, 255, 255, 255]}, "outlineWidth": 3, "pixelOffset": {"cartesian2": [14, 0]}},
+   "properties": {"capacity": 41915}},
+  {"id": "approach", "name": "Glowing approach",
+   "polyline": {"positions": {"cartographicDegrees": [-122.4000, 37.7700, 0, -122.3950, 37.7740, 0, -122.3893, 37.7786, 0]},
+                "width": 6, "clampToGround": true,
+                "material": {"polylineGlow": {"color": {"rgba": [80, 200, 255, 255]}, "glowPower": 0.4}}}},
+  {"id": "dashed", "name": "Dashed boundary",
+   "polyline": {"positions": {"cartographicDegrees": [-122.3850, 37.7740, 0, -122.3850, 37.7830, 0, -122.3800, 37.7830, 0]},
+                "width": 4, "clampToGround": true,
+                "material": {"polylineDash": {"color": {"rgba": [255, 230, 0, 255]}, "dashLength": 14}}}},
+  {"id": "zone", "name": "Fan zone",
+   "polygon": {"positions": {"cartographicDegrees": [-122.3880, 37.7760, 0, -122.3850, 37.7760, 0, -122.3850, 37.7780, 0, -122.3880, 37.7780, 0]},
+               "material": {"solidColor": {"color": {"rgba": [255, 60, 60, 110]}}},
+               "outline": true, "outlineColor": {"rgba": [255, 255, 255, 255]}, "heightReference": "CLAMP_TO_GROUND"}}
+]

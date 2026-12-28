@@ -2,6 +2,7 @@
 
 #include <cesium_bgfx/Export.h>
 #include <Cesium3DTilesSelection/IPrepareRendererResources.h>
+#include <CesiumGltf/Model.h>
 #include <CesiumImage/Ktx2TranscodeTargets.h>
 
 #include <bgfx/bgfx.h>
@@ -92,6 +93,16 @@ public:
     // Must be called after bgfx::init() and before bgfx::shutdown().
     void initGpuResources();
     void shutdownGpuResources();
+
+    // Prepares a standalone glTF (not part of a tileset) synchronously on the
+    // calling thread, which must be the render thread. `modelToEcef` maps the
+    // glTF's Z-up space (after the Y-up to Z-up conversion) to ECEF. Returns
+    // null if the model has nothing drawable. Free with freeStandaloneModel().
+    BgfxTileRenderResources* prepareStandaloneModel(
+        const CesiumAsync::AsyncSystem& asyncSystem,
+        CesiumGltf::Model&& model,
+        const glm::dmat4& modelToEcef);
+    static void freeStandaloneModel(BgfxTileRenderResources* pResources) noexcept;
 
     // Query bgfx hardware capabilities to tell cesium-native which KTX2 formats to transcode to.
     static CesiumImage::Ktx2TranscodeTargets queryKtx2TranscodeTargets();

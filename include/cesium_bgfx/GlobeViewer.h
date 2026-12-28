@@ -1,6 +1,8 @@
 #pragma once
 
+#include <cesium_bgfx/EntityManager.h>
 #include <cesium_bgfx/GlobeViewerConfig.h>
+#include <cesium_bgfx/TilePicker.h>
 #include <cesium_bgfx/Export.h>
 #include <cesium_bgfx/GlobeCamera.h>
 #include <cesium_bgfx/InputController.h>
@@ -106,6 +108,34 @@ public:
     // request applied at the start of the next one. Both work from any thread.
     GlobeCamera::View cameraView() const;
     void setCameraView(const GlobeCamera::View& view);
+
+    // --- Entities and vector data ------------------------------------------
+    // Points, lines, polygons, billboards, labels and glTF models placed on the
+    // globe, optionally draped onto the loaded terrain / 3D Tiles (see Entity
+    // and EntityManager). All of these work from any thread, at any time (the
+    // entities are kept across graphics restarts); the render thread picks the
+    // changes up at the start of its next frame. GPU resources of removed
+    // entities are destroyed then, the rest on shutdown().
+    EntityManager& entities() noexcept;
+    EntityId addEntity(Entity entity);
+    bool removeEntity(const EntityId& id);
+    void clearEntities();
+    bool setEntityVisible(const EntityId& id, bool visible);
+    // Loads a GeoJSON / KML / CZML file (or text) into a layer of entities.
+    VectorSourceResult addVectorSource(const VectorSource& source);
+    size_t removeVectorSource(const std::string& layerId);
+    bool setVectorSourceVisible(const std::string& layerId, bool visible);
+
+    // --- Picking -------------------------------------------------------------
+    // The result of the last Pick action (a click, by default). Any thread.
+    PickResult lastPick() const;
+    // Called on the render thread after every Pick action with what was
+    // under the cursor: an entity (PickResult::entityId, its properties in
+    // `metadata`) or a tile. Pass an empty function to remove it.
+    void setPickCallback(std::function<void(const PickResult&)> callback);
+    // Picks at window coordinates: entities first, where they are not hidden
+    // by terrain or tiles, else tiles. Render thread, between frames.
+    PickResult pick(double mouseX, double mouseY);
 
     // The live camera and input controller. Render thread only.
     GlobeCamera& camera() noexcept;

@@ -110,6 +110,7 @@ endfunction()
 function(compile_bgfx_shader_profile PROFILE_NAME PLATFORM PROFILE_VS PROFILE_FS)
     compile_bgfx_shader_pair(${PROFILE_NAME} ${PLATFORM} ${PROFILE_VS} ${PROFILE_FS} "tile")
     compile_bgfx_shader_pair(${PROFILE_NAME} ${PLATFORM} ${PROFILE_VS} ${PROFILE_FS} "sky")
+    compile_bgfx_shader_pair(${PROFILE_NAME} ${PLATFORM} ${PROFILE_VS} ${PROFILE_FS} "vector")
     set(ALL_SHADER_OUTPUTS ${ALL_SHADER_OUTPUTS} PARENT_SCOPE)
 endfunction()
 
@@ -147,6 +148,15 @@ set(CESIUM_BGFX_SOURCES
     src/SkyRenderer.cpp
     src/ThreadPoolTaskProcessor.cpp
     src/TilePicker.cpp
+    src/EntityManager.cpp
+    src/EntityPicker.cpp
+    src/EntityRenderer.cpp
+    src/FontAtlas.cpp
+    src/VectorMath.cpp
+    src/VectorLoaders.cpp
+    src/GeoJsonLoader.cpp
+    src/KmlLoader.cpp
+    src/CzmlLoader.cpp
 )
 
 set(CESIUM_BGFX_PUBLIC_LIBS
@@ -163,7 +173,9 @@ set(CESIUM_BGFX_PUBLIC_LIBS
 )
 set(CESIUM_BGFX_PRIVATE_LIBS
     CesiumCurl
+    CesiumGltfReader
     CesiumImage
+    CesiumVectorData
     bimg
 )
 
@@ -174,6 +186,12 @@ function(cesium_bgfx_configure_library TARGET)
     )
     target_compile_definitions(${TARGET} PRIVATE
         CESIUM_BGFX_DEFAULT_SHADER_DIR="${SHADER_OUT_DIR}"
+    )
+    # stb_truetype (label font atlas) and bgfx's built-in bitmap font.
+    target_include_directories(${TARGET} PRIVATE
+        "${CMAKE_BINARY_DIR}/_deps/bgfx-src/3rdparty/stb"
+        "${CMAKE_BINARY_DIR}/_deps/bgfx-src/src"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src"
     )
     target_link_libraries(${TARGET}
         PUBLIC ${CESIUM_BGFX_PUBLIC_LIBS}
@@ -267,6 +285,23 @@ if(CESIUM_BGFX_BUILD_TESTS)
     add_executable(camera-test tests/camera_test.cpp)
     target_link_libraries(camera-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})
     add_test(NAME camera COMMAND camera-test)
+
+    # Vector data: loaders, triangulation, RTE math, entities, picking (no GPU).
+    add_executable(vector-test tests/vector_test.cpp)
+    target_link_libraries(vector-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(vector-test PRIVATE -Wall -Wextra)
+    endif()
+    add_test(NAME vector_data COMMAND vector-test)
+
+    # Entity renderer on bgfx's no-op backend: lifecycle of every GPU resource.
+    add_executable(entity-gpu-test tests/entity_gpu_test.cpp)
+    target_include_directories(entity-gpu-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(entity-gpu-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(entity-gpu-test PRIVATE -Wall -Wextra)
+    endif()
+    add_test(NAME entity_gpu COMMAND entity-gpu-test ${CMAKE_CURRENT_BINARY_DIR})
 
     add_executable(auto-quality-test tests/auto_quality_test.cpp)
     target_link_libraries(auto-quality-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})

@@ -10,6 +10,8 @@ with [bgfx](https://github.com/bkaradzic/bgfx).
 - Raster overlays (Cesium ion or TMS), procedural sky, aerial haze
 - Picking with `EXT_structural_metadata` property lookup
 - On-screen data attribution
+- Vector data and entities: polylines, polygons, billboards, SDF text labels and
+  glTF models, draped onto terrain / 3D Tiles; GeoJSON, KML and CZML loaders
 
 ## Build
 
@@ -174,6 +176,69 @@ is ON. Public headers live in `include/cesium_bgfx/`
   defaults to the build directory, so call it when shipping the shaders
   elsewhere.
 
+## Vector data and entities
+
+`GlobeViewer::entities()` (an `EntityManager`) holds plain-data entities. It is
+thread-safe, works before `initialize()`, and the entities survive graphics
+restarts; the render thread builds the GPU objects at the start of each frame
+and destroys them when an entity is removed or on `shutdown()`.
+
+```cpp
+cesium_bgfx::GlobeViewer viewer(config, window);
+
+// A file (GeoJSON, KML or CZML, detected from the name) as one layer.
+cesium_bgfx::VectorSource source;
+source.path = "parks.geojson";
+source.defaults.heightMode = cesium_bgfx::HeightMode::ClampToGround;
+auto loaded = viewer.addVectorSource(source);            // loaded.layerId, loaded.errors, ...
+viewer.setVectorSourceVisible(loaded.layerId, false);
+viewer.removeVectorSource(loaded.layerId);
+
+// Or entities built by hand.
+cesium_bgfx::Entity e;
+e.id = "tower";
+e.position.value = {2.2945, 48.8584, 0.0};              // lon, lat, height
+e.billboard = cesium_bgfx::BillboardGraphics{};         // "builtin:pin" by default
+e.billboard->heightMode = cesium_bgfx::HeightMode::ClampToGround;
+e.label = cesium_bgfx::LabelGraphics{};
+e.label->text = "Eiffel Tower";
+viewer.addEntity(e);
+
+viewer.setPickCallback([](const cesium_bgfx::PickResult& pick) {
+    if (!pick.entityId.empty()) { /* pick.entityName, pick.metadata = the entity's properties */ }
+});
+```
+
+- **Graphics**: `PolylineGraphics` (pixel width, colour, opacity, solid / dashed /
+  glow), `PolygonGraphics` (triangulated fill with holes, outline),
+  `BillboardGraphics` (built-in marker, image file or `data:` URI; anchors,
+  pixel offset, scale by distance), `LabelGraphics` (signed-distance-field text
+  with outline; TrueType font found on the system, else a built-in bitmap
+  font), `ModelGraphics` (a `.glb` or self-contained `.gltf`, placed by
+  lon / lat / height and heading / pitch / roll).
+- **Height modes**: `Absolute` (ellipsoid height), `ClampToGround`,
+  `RelativeToGround`. Draped geometry is sampled against the tiles that are
+  currently rendered (ray casts through `TilePicker`) and follows them as they
+  refine, at most once every 1.5 s. Z-fighting is avoided by pulling the
+  geometry towards the eye in the vertex shader. Lines are densified and
+  polygons subdivided (within a vertex budget) so they follow the surface.
+- **Declutter**: labels (and billboards with `declutter = true`) hide each other
+  when they overlap; the nearer one wins.
+- **Picking**: the Pick action tests entities first (billboards and labels, then
+  lines and models, then polygons), unless terrain or buildings are in front.
+  `EntityPicker` does the same without a GPU.
+- **CZML**: sampled `position` (`cartographicDegrees` with `epoch`) is parsed
+  into `Entity::position.samples` with the interpolation settings, ready for a
+  clock; for now entities sit at the first sample.
+
+Try it with the viewer (`tests/data` has one sample of each format):
+
+```sh
+./build/cesium-bgfx-viewer --geojson tests/data/sample.geojson --clamp
+./build/cesium-bgfx-viewer --kml tests/data/sample.kml --czml tests/data/sample.czml
+./build/cesium-bgfx-viewer --model ship.glb --model-scale 5 --lon 4.9 --lat 52.37
+```
+
 ## Run the test viewer
 
 The viewer (`tests/viewer_test.cpp`) is an interactive program that exercises the
@@ -273,6 +338,16 @@ on its own, from any windowing system, through its `on*()` event functions
   height near the view centre, so on steep terrain the grabbed point can drift
   slightly from the cursor. Collision detection only knows the loaded tiles.
 - Only triangle-list primitives are drawn.
+- Vector data: draping samples the rendered tiles instead of rasterizing onto
+  them (`CesiumVectorOverlays` is not used: the shaders have two overlay
+  slots, and sampling also works for 3D Tiles buildings). Draped polygons and
+  lines are therefore piecewise linear between samples. Every entity owns its
+  own GPU buffers, so tens of thousands of entities are limited by bgfx handle
+  counts (`BGFX_CONFIG_MAX_VERTEX_BUFFERS` is 32768). Polygon fills have no
+  extrusion; billboard images are read from files or `data:` URIs only (no
+  HTTP); models are read synchronously on the render thread and external
+  `.bin` / image files next to a `.gltf` are not resolved; KML `Folder`
+  visibility and CZML `orientation` are not applied.
 - All textures of a material use the base color texture's UV set.
 - Normal maps are ignored on meshes without tangents.
 - Picking tests every triangle of the visible tiles and reads feature IDs from

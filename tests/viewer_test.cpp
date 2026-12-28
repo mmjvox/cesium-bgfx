@@ -3,6 +3,7 @@
 #include "SdlWindow.h"
 
 #include <cesium_bgfx/GlobeViewer.h>
+#include <cesium_bgfx/VectorMath.h>
 
 #include <charconv>
 #include <cmath>
@@ -11,6 +12,8 @@
 #include <cstdlib>
 #include <string>
 #include <type_traits>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -51,6 +54,15 @@ void printUsage(const char* argv0) {
         "  --monitor <index>           Monitor for fullscreen (default: primary)\n"
         "  --no-vsync                  Disable vsync\n"
         "  --max-fps <n>               Frame cap when vsync is off\n"
+        "Vector data (may be repeated; all are drawn together):\n"
+        "  --geojson <file>            Load a GeoJSON file\n"
+        "  --kml <file>                Load a KML file\n"
+        "  --czml <file>               Load a CZML file\n"
+        "  --clamp                     Drape loaded vector data onto the terrain / tiles\n"
+        "  --model <file.glb>          Place a glTF model at the camera target (see --model-scale)\n"
+        "  --model-scale <s>           Scale of --model (default: 1)\n"
+        "  --font <file.ttf>           Font for labels (default: a system font)\n"
+        "  Click an object with the pick button to print its id and properties.\n"
         "Other:\n"
         "  --screenshot <file.png>     Save a PNG once visible tiles finish loading, then exit\n"
         "  --screenshot-timeout <sec>  Capture anyway after this long (default: 150)\n"
@@ -59,6 +71,15 @@ void printUsage(const char* argv0) {
 }
 
 enum class ParseResult { Run, Exit, Error };
+
+// What the command line asks for beyond GlobeViewerConfig.
+struct VectorArgs {
+    std::vector<std::pair<cesium_bgfx::VectorFormat, std::string>> sources;
+    bool clamp = false;
+    bool cameraGiven = false;
+    std::string model;
+    double modelScale = 1.0;
+};
 
 // Whole-string numeric parsing: rejects trailing junk, overflow, inf and nan.
 template <typename T>
@@ -136,7 +157,7 @@ bool parseGpuVendor(const std::string& name, uint16_t& out) {
 
 bool isPowerOfTwo(uint32_t v) { return v >= 1 && (v & (v - 1)) == 0; }
 
-ParseResult parseArgs(int argc, char** argv, cesium_bgfx::GlobeViewerConfig& config) {
+ParseResult parseArgs(int argc, char** argv, cesium_bgfx::GlobeViewerConfig& config, VectorArgs& vector) {
     using cesium_bgfx::QualityPreset;
 
     if (const char* envToken = std::getenv("CESIUM_ION_TOKEN")) {
@@ -180,6 +201,10 @@ ParseResult parseArgs(int argc, char** argv, cesium_bgfx::GlobeViewerConfig& con
             display.vsync = false;
             continue;
         }
+        if (arg == "--clamp") {
+            vector.clamp = true;
+            continue;
+        }
         if (arg == "--no-aniso") {
             quality.anisotropicFiltering = false;
             quality.autoDetect = false;
@@ -215,12 +240,27 @@ ParseResult parseArgs(int argc, char** argv, cesium_bgfx::GlobeViewerConfig& con
             ok = parseNumber(value, config.lighting.sunAzimuthDeg);
         } else if (arg == "--sun-el") {
             ok = parseNumber(value, config.lighting.sunElevationDeg);
+        } else if (arg == "--geojson") {
+            vector.sources.emplace_back(cesium_bgfx::VectorFormat::GeoJson, value);
+        } else if (arg == "--kml") {
+            vector.sources.emplace_back(cesium_bgfx::VectorFormat::Kml, value);
+        } else if (arg == "--czml") {
+            vector.sources.emplace_back(cesium_bgfx::VectorFormat::Czml, value);
+        } else if (arg == "--model") {
+            vector.model = value;
+        } else if (arg == "--model-scale") {
+            ok = parseNumber(value, vector.modelScale) && vector.modelScale > 0.0;
+        } else if (arg == "--font") {
+            config.vector.fontPath = value;
         } else if (arg == "--lon") {
             ok = parseNumber(value, config.camera.longitudeDeg);
+            vector.cameraGiven = true;
         } else if (arg == "--lat") {
             ok = parseNumber(value, config.camera.latitudeDeg);
+            vector.cameraGiven = true;
         } else if (arg == "--dist") {
             ok = parseNumber(value, config.camera.distance);
+            vector.cameraGiven = true;
         } else if (arg == "--heading") {
             ok = parseNumber(value, config.camera.headingDeg);
         } else if (arg == "--pitch") {
@@ -292,11 +332,103 @@ ParseResult parseArgs(int argc, char** argv, cesium_bgfx::GlobeViewerConfig& con
 
 } // namespace
 
+// Loads the --geojson / --kml / --czml files and --model into the viewer, and
+// (unless the camera was set explicitly) frames the data.
+bool loadVectorData(cesium_bgfx::GlobeViewer& viewer, cesium_bgfx::GlobeViewerConfig& config, const VectorArgs& args) {
+    using namespace cesium_bgfx;
+    double minLon = 1e9, maxLon = -1e9, minLat = 1e9, maxLat = -1e9;
+    size_t total = 0;
+    const auto include = [&](const LonLatHeight& p) {
+        minLon = std::min(minLon, p.lonDeg);
+        maxLon = std::max(maxLon, p.lonDeg);
+        minLat = std::min(minLat, p.latDeg);
+        maxLat = std::max(maxLat, p.latDeg);
+    };
+
+    for (const auto& [format, path] : args.sources) {
+        VectorSource source;
+        source.format = format;
+        source.path   = path;
+        if (args.clamp) {
+            source.defaults.heightMode = HeightMode::ClampToGround;
+        }
+        const VectorSourceResult result = viewer.addVectorSource(source);
+        for (const std::string& warning : result.warnings) {
+            std::fprintf(stderr, "%s: warning: %s\n", path.c_str(), warning.c_str());
+        }
+        for (const std::string& error : result.errors) {
+            std::fprintf(stderr, "%s: error: %s\n", path.c_str(), error.c_str());
+        }
+        if (!result.ok() && result.entityCount == 0) {
+            return false;
+        }
+        std::printf("Loaded %zu entities from %s (layer '%s')\n", result.entityCount, path.c_str(), result.layerId.c_str());
+        total += result.entityCount;
+    }
+    if (args.clamp) {
+        // KML / CZML carry their own height modes; --clamp drapes everything.
+        for (const std::string& layer : viewer.entities().vectorSources()) {
+            viewer.entities().updateVectorSource(layer, [](Entity& e) {
+                if (e.billboard) { e.billboard->heightMode = HeightMode::ClampToGround; }
+                if (e.label) { e.label->heightMode = HeightMode::ClampToGround; }
+                if (e.polyline) { e.polyline->heightMode = HeightMode::ClampToGround; }
+                if (e.polygon) { e.polygon->heightMode = HeightMode::ClampToGround; }
+                if (e.model) { e.model->heightMode = HeightMode::ClampToGround; }
+            });
+        }
+    }
+    if (!args.model.empty()) {
+        Entity e;
+        e.id   = "model";
+        e.name = args.model;
+        e.position.value = {config.camera.longitudeDeg, config.camera.latitudeDeg, 0.0};
+        ModelGraphics model;
+        model.uri        = args.model;
+        model.scale      = static_cast<float>(args.modelScale);
+        model.heightMode = args.clamp ? HeightMode::ClampToGround : HeightMode::Absolute;
+        e.model          = model;
+        viewer.addEntity(std::move(e));
+        ++total;
+    }
+
+    if (!args.cameraGiven && total > 0) {
+        for (const auto& item : viewer.entities().snapshot()) {
+            const Entity& e = *item.entity;
+            if (e.billboard || e.label || e.model) {
+                include(e.position.value);
+            }
+            if (e.polyline) {
+                for (const auto& p : e.polyline->positions) { include(p); }
+            }
+            if (e.polygon && !e.polygon->rings.empty()) {
+                for (const auto& p : e.polygon->rings[0]) { include(p); }
+            }
+        }
+        if (minLon <= maxLon) {
+            const double lat0   = 0.5 * (minLat + maxLat);
+            const double width  = (maxLon - minLon) * 111320.0 * std::cos(lat0 * 3.14159265358979 / 180.0);
+            const double height = (maxLat - minLat) * 110574.0;
+            GlobeCamera::View view;
+            view.longitudeDeg = 0.5 * (minLon + maxLon);
+            view.latitudeDeg  = lat0;
+            view.distanceMeters = std::max(300.0, 1.6 * std::max(width, height));
+            view.pitchDeg     = -60.0;
+            config.camera.longitudeDeg = view.longitudeDeg;
+            config.camera.latitudeDeg  = view.latitudeDeg;
+            config.camera.distance     = view.distanceMeters;
+            config.camera.pitchDeg     = view.pitchDeg;
+            viewer.setCameraView(view);
+        }
+    }
+    return true;
+}
+
 int main(int argc, char** argv) {
     cesium_bgfx::GlobeViewerConfig config;
     config.handleQuitSignals = true;
 
-    const ParseResult parsed = parseArgs(argc, argv, config);
+    VectorArgs vectorArgs;
+    const ParseResult parsed = parseArgs(argc, argv, config, vectorArgs);
     if (parsed != ParseResult::Run) {
         return parsed == ParseResult::Exit ? 0 : 2;
     }
@@ -305,5 +437,9 @@ int main(int argc, char** argv) {
     if (!window) {
         return 1;
     }
-    return cesium_bgfx::GlobeViewer(config, window).run();
+    cesium_bgfx::GlobeViewer viewer(config, window);
+    if (!loadVectorData(viewer, config, vectorArgs)) {
+        return 2;
+    }
+    return viewer.run();
 }

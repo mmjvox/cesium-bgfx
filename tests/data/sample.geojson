@@ -1,0 +1,19 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {"type": "Feature", "properties": {"title": "Ferry Building", "marker-color": "#e63946", "kind": "landmark"},
+     "geometry": {"type": "Point", "coordinates": [-122.3935, 37.7955]}},
+    {"type": "Feature", "properties": {"title": "Oracle Park", "marker-color": "#2a9d8f", "kind": "stadium"},
+     "geometry": {"type": "Point", "coordinates": [-122.3893, 37.7786]}},
+    {"type": "Feature", "properties": {"title": "Coit Tower", "marker-color": "#e9c46a", "kind": "landmark"},
+     "geometry": {"type": "Point", "coordinates": [-122.4058, 37.8024]}},
+    {"type": "Feature", "properties": {"name": "Embarcadero walk", "stroke": "#00b4d8", "stroke-width": 5},
+     "geometry": {"type": "LineString", "coordinates": [
+        [-122.4058, 37.8024], [-122.4010, 37.8000], [-122.3975, 37.7975], [-122.3935, 37.7955],
+        [-122.3900, 37.7915], [-122.3880, 37.7850], [-122.3893, 37.7786]]}},
+    {"type": "Feature", "properties": {"name": "Plaza with a pond", "fill": "#90be6d", "fill-opacity": 0.45, "stroke": "#2d6a4f", "stroke-width": 3},
+     "geometry": {"type": "Polygon", "coordinates": [
+        [[-122.3990, 37.7890], [-122.3930, 37.7890], [-122.3920, 37.7840], [-122.3995, 37.7835], [-122.3990, 37.7890]],
+        [[-122.3970, 37.7870], [-122.3950, 37.7870], [-122.3950, 37.7855], [-122.3970, 37.7855], [-122.3970, 37.7870]]]}}
+  ]
+}

@@ -1016,6 +1016,43 @@ void BgfxPrepareRendererResources::free(
     }
 }
 
+BgfxTileRenderResources* BgfxPrepareRendererResources::prepareStandaloneModel(
+    const CesiumAsync::AsyncSystem& asyncSystem,
+    CesiumGltf::Model&& model,
+    const glm::dmat4& modelToEcef) {
+    Cesium3DTilesSelection::TileLoadResult loadResult =
+        Cesium3DTilesSelection::TileLoadResult::createFailedResult(nullptr, nullptr);
+    loadResult.contentKind = std::move(model);
+    loadResult.glTFUpAxis  = CesiumGeometry::Axis::Y;
+    loadResult.state       = Cesium3DTilesSelection::TileLoadResultState::Success;
+    loadResult.ellipsoid   = CesiumGeospatial::Ellipsoid::WGS84;
+    auto result = prepareInLoadThread(asyncSystem, std::move(loadResult), modelToEcef, std::any{})
+                      .waitInMainThread();
+    // prepareInMainThread does not use the tile.
+    Cesium3DTilesSelection::Tile tile(nullptr);
+    return static_cast<BgfxTileRenderResources*>(prepareInMainThread(tile, result.pRenderResources));
+}
+
+void BgfxPrepareRendererResources::freeStandaloneModel(BgfxTileRenderResources* pResources) noexcept {
+    if (!pResources) {
+        return;
+    }
+    for (const BgfxPrimitiveRenderResource& prim : pResources->primitives) {
+        if (bgfx::isValid(prim.vbh)) {
+            bgfx::destroy(prim.vbh);
+        }
+        if (bgfx::isValid(prim.ibh)) {
+            bgfx::destroy(prim.ibh);
+        }
+    }
+    for (bgfx::TextureHandle tex : pResources->textures) {
+        if (bgfx::isValid(tex)) {
+            bgfx::destroy(tex);
+        }
+    }
+    delete pResources;
+}
+
 void BgfxPrepareRendererResources::attachRasterInMainThread(
     const Cesium3DTilesSelection::Tile& tile,
     int32_t overlayTextureCoordinateID,

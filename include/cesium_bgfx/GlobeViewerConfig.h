@@ -186,6 +186,15 @@ struct ScreenshotSettings {
     double timeoutSec = 150.0;
 };
 
+// Entities, vector data and labels (see EntityManager).
+struct VectorSettings {
+    bool operator==(const VectorSettings&) const = default;
+
+    // TrueType font for labels, read when the viewer is initialized. Empty:
+    // look for a common system font, else use a built-in bitmap font.
+    std::string fontPath{};
+};
+
 // ---------------------------------------------------------------------------
 // Everything GlobeViewer needs.
 // ---------------------------------------------------------------------------
@@ -197,6 +206,7 @@ struct GlobeViewerConfig {
     LightingSettings lighting{};
     CameraSettings camera{};
     ScreenshotSettings screenshot{};
+    VectorSettings vector{};
 
     // Keyboard and mouse: what each input does, and how the camera feels.
     // Defaults follow CesiumJS. Every action can be disabled or remapped, also

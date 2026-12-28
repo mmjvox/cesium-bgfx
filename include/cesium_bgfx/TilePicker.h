@@ -23,6 +23,12 @@ struct PickResult {
     double longitudeDeg = 0.0;
     double heightMeters = 0.0;
 
+    // Set when an entity (billboard, label, polyline, polygon, model) was
+    // picked rather than a tile: its id and name; `metadata` then holds the
+    // entity's properties.
+    std::string entityId;
+    std::string entityName;
+
     const Cesium3DTilesSelection::Tile* pTile = nullptr;
     int64_t featureId = -1;
     std::vector<std::pair<std::string, std::string>> metadata;

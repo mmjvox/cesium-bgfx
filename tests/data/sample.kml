@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2">
+<Document>
+  <name>cesium-bgfx sample</name>
+  <Style id="park"><PolyStyle><color>7f50c878</color></PolyStyle><LineStyle><color>ff50c878</color><width>3</width></LineStyle></Style>
+  <Style id="route"><LineStyle><color>ff0080ff</color><width>5</width></LineStyle></Style>
+  <Style id="pin"><IconStyle><color>ff3030ff</color><scale>1.2</scale></IconStyle><LabelStyle><scale>1.1</scale></LabelStyle></Style>
+  <Folder>
+    <name>Places</name>
+    <Placemark><name>Palace of Fine Arts</name><styleUrl>#pin</styleUrl>
+      <ExtendedData><Data name="built"><value>1915</value></Data></ExtendedData>
+      <Point><coordinates>-122.4486,37.8029,0</coordinates></Point></Placemark>
+    <Placemark><name>Crissy Field</name><styleUrl>#park</styleUrl>
+      <Polygon><tessellate>1</tessellate><outerBoundaryIs><LinearRing><coordinates>
+        -122.4600,37.8070,0 -122.4470,37.8075,0 -122.4440,37.8050,0 -122.4580,37.8040,0 -122.4600,37.8070,0
+      </coordinates></LinearRing></outerBoundaryIs></Polygon></Placemark>
+  </Folder>
+  <Placemark><name>Marina route</name><styleUrl>#route</styleUrl>
+    <LineString><tessellate>1</tessellate><coordinates>
+      -122.4600,37.8070,0 -122.4540,37.8062,0 -122.4486,37.8029,0 -122.4430,37.8000,0
+    </coordinates></LineString></Placemark>
+</Document>
+</kml>

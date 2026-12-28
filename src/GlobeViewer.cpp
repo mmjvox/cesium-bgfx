@@ -16,6 +16,9 @@
 #include <cesium_bgfx/AdaptiveQuality.h>
 #include <cesium_bgfx/BgfxContext.h>
 #include <cesium_bgfx/BgfxPrepareRendererResources.h>
+#include <cesium_bgfx/EntityPicker.h>
+#include <cesium_bgfx/VectorMath.h>
+#include "EntityRenderer.h"
 #include <cesium_bgfx/HardwareProbe.h>
 #include <cesium_bgfx/GlobeViewer.h>
 #include <cesium_bgfx/InputController.h>
@@ -29,8 +32,10 @@
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#include <functional>
 #include <cstdio>
 #include <filesystem>
+#include <limits>
 #include <spdlog/spdlog.h>
 
 #include <glm/gtc/type_ptr.hpp>
@@ -53,6 +58,8 @@ constexpr double kDegToRad = 3.14159265358979323846 / 180.0;
 // second one, drawn afterwards from far to near.
 constexpr bgfx::ViewId kMainView  = 0;
 constexpr bgfx::ViewId kBlendView = 1;
+// Entities (vector data, billboards, labels) go last, depth-tested against the globe.
+constexpr bgfx::ViewId kVectorView = 2;
 
 // Set from SIGINT / SIGTERM (GlobeViewerConfig::handleQuitSignals).
 std::atomic<bool> gSignalQuit{false};
@@ -120,6 +127,9 @@ void logPickResult(const PickResult& pick) {
     if (pick.pTile) {
         std::printf(" | Tile: %p", static_cast<const void*>(pick.pTile));
     }
+    if (!pick.entityId.empty()) {
+        std::printf(" | Entity: %s (%s)", pick.entityId.c_str(), pick.entityName.c_str());
+    }
     if (pick.featureId >= 0) {
         std::printf(" | FeatureID: %lld", static_cast<long long>(pick.featureId));
     }
@@ -155,11 +165,17 @@ struct GlobeViewer::Impl {
     bool restartGraphics(GlobeViewerConfig next);
     void handleActions();
     void sampleSurface(double deltaTime);
+    PickResult pickAt(double mouseX, double mouseY, uint32_t viewportW, uint32_t viewportH);
+    void publishPick(const PickResult& result);
 
     std::shared_ptr<Window> window;
     GlobeViewerConfig config;
     BgfxContext bgfxContext;
     SkyRenderer skyRenderer;
+    EntityManager entityManager;
+    EntityRenderer entityRenderer;
+    std::function<void(const PickResult&)> pickCallback; // guarded by `mutex`
+    PickResult sharedLastPick;                           // guarded by `mutex`
     bgfx::ProgramHandle tileProgram      = BGFX_INVALID_HANDLE;
     bgfx::UniformHandle uTexColor        = BGFX_INVALID_HANDLE;
     bgfx::UniformHandle uTexMR           = BGFX_INVALID_HANDLE;
@@ -222,6 +238,7 @@ struct GlobeViewer::Impl {
     uint32_t windowedHeight = 0;
 
     PickResult lastPick;
+    uint64_t groundVersion = 0;
     double surfaceSampleTimer = 0.0;
     std::vector<Cesium3DTilesSelection::Tile::ConstPointer> lastRenderedTiles;
 };
@@ -536,6 +553,7 @@ bool GlobeViewer::Impl::initialize() {
     // Opaque geometry and sky go to the first view; blended geometry goes to a
     // second one, drawn afterwards from far to near.
     bgfx::setViewMode(kBlendView, bgfx::ViewMode::DepthDescending);
+    bgfx::setViewMode(kVectorView, bgfx::ViewMode::Sequential);
 
     // Pick settings for the detected hardware (QualityPreset::Auto / autoTune).
     {
@@ -579,6 +597,9 @@ bool GlobeViewer::Impl::initialize() {
     // 3. GPU resources for tile content, then the tileset itself.
     pRendererResources = std::make_shared<BgfxPrepareRendererResources>();
     pRendererResources->initGpuResources();
+    if (!entityRenderer.init(bgfxContext, *pRendererResources, asyncSystem, config.vector.fontPath)) {
+        std::fprintf(stderr, "Entities will not be drawn (vector renderer failed to initialize).\n");
+    }
     createTileset();
 
     // 5. Set up double-precision WGS84 globe camera.
@@ -774,9 +795,9 @@ bool GlobeViewer::Impl::renderFrame() {
     sampleSurface(deltaTime);
 
     if (input.consume(ControlAction::Pick)) {
-        lastPick = TilePicker::pick(camera, input.cursorX(), input.cursorY(), viewportW, viewportH,
-                                    lastRenderedTiles);
+        lastPick = pickAt(input.cursorX(), input.cursorY(), viewportW, viewportH);
         logPickResult(lastPick);
+        publishPick(lastPick);
     }
     if (input.consume(ControlAction::FlyTo)) {
         const PickResult hit =
@@ -803,7 +824,7 @@ bool GlobeViewer::Impl::renderFrame() {
     // Set RTE view (eye at origin) and altitude-adaptive perspective projection.
     const glm::mat4 viewRte = camera.getViewMatrixRte();
     const glm::mat4 proj    = camera.getProjectionMatrix(width, height, homogeneousDepth);
-    for (const bgfx::ViewId view : {kMainView, kBlendView}) {
+    for (const bgfx::ViewId view : {kMainView, kBlendView, kVectorView}) {
         bgfx::setViewTransform(view, glm::value_ptr(viewRte), glm::value_ptr(proj));
         bgfx::setViewRect(view, 0, 0, static_cast<uint16_t>(width), static_cast<uint16_t>(height));
     }
@@ -814,6 +835,88 @@ bool GlobeViewer::Impl::renderFrame() {
 
     uint32_t renderedTiles = 0;
     uint32_t drawCalls     = 0;
+
+    // Draws one tile's (or standalone model's) primitives with the PBR program.
+    const glm::dvec3 camPosEcef         = camera.getPositionEcef();
+    const bgfx::TextureHandle whiteTex  = pRendererResources->getFallbackWhiteTexture();
+    const bgfx::TextureHandle normalTex = pRendererResources->getFallbackNormalTexture();
+    const auto drawResources = [&](const BgfxTileRenderResources* pResources) {
+        const auto& ov0 = pResources->rasterOverlays[0];
+        const auto& ov1 = pResources->rasterOverlays[1];
+        const glm::vec4 ov0Transform(ov0.translation, ov0.scale);
+        const glm::vec4 ov1Transform(ov1.translation, ov1.scale);
+        const glm::vec4 ovFlags(ov0.active ? 1.0f : 0.0f, ov1.active ? 1.0f : 0.0f,
+                                static_cast<float>(camera.getAltitudeMeters()), config.lighting.fogDensity);
+
+        auto resolveTex = [&](int32_t idx, bgfx::TextureHandle fallback) {
+            if (idx >= 0 && static_cast<size_t>(idx) < pResources->textures.size() &&
+                bgfx::isValid(pResources->textures[static_cast<size_t>(idx)])) {
+                return pResources->textures[static_cast<size_t>(idx)];
+            }
+            return fallback;
+        };
+
+        for (const cesium_bgfx::BgfxPrimitiveRenderResource& prim : pResources->primitives) {
+            if (!bgfx::isValid(prim.vbh)) {
+                continue;
+            }
+
+            // Relative-to-Eye (RTE) origin rebasing in double precision BEFORE float cast!
+            glm::dmat4 modelRte = prim.modelToEcef;
+            modelRte[3]         = glm::dvec4(glm::dvec3(modelRte[3]) - camPosEcef, 1.0);
+            const glm::mat4 modelRteFloat(modelRte);
+
+            bgfx::setTransform(glm::value_ptr(modelRteFloat));
+            bgfx::setVertexBuffer(0, prim.vbh);
+            if (bgfx::isValid(prim.ibh)) {
+                bgfx::setIndexBuffer(prim.ibh);
+            }
+
+            bgfx::setTexture(0, uTexColor, resolveTex(prim.baseColorTexIndex, whiteTex));
+            bgfx::setTexture(1, uTexMR, resolveTex(prim.metallicRoughnessTexIndex, whiteTex));
+            bgfx::setTexture(2, uTexNorm, resolveTex(prim.normalTexIndex, normalTex));
+            bgfx::setTexture(3, uTexEmis, resolveTex(prim.emissiveTexIndex, whiteTex));
+            bgfx::setTexture(4, uTexOv0, ov0.active ? ov0.texture : whiteTex);
+            bgfx::setTexture(5, uTexOv1, ov1.active ? ov1.texture : whiteTex);
+
+            const glm::vec4 pbrFactors(prim.metallicFactor, prim.roughnessFactor, prim.normalScale,
+                                       (prim.normalTexIndex >= 0) ? 1.0f : 0.0f);
+            const glm::vec4 emissiveFactor(prim.emissiveFactor, 0.0f);
+
+            bgfx::setUniform(uBaseColorFactor, glm::value_ptr(prim.baseColorFactor));
+            bgfx::setUniform(uPbrFactors, glm::value_ptr(pbrFactors));
+            bgfx::setUniform(uEmissiveFactor, glm::value_ptr(emissiveFactor));
+            bgfx::setUniform(uSunDirIntensity, glm::value_ptr(sunDirIntensity));
+            bgfx::setUniform(uSunColorAmbient, glm::value_ptr(sunColorAmbient));
+            bgfx::setUniform(uOv0Transform, glm::value_ptr(ov0Transform));
+            bgfx::setUniform(uOv1Transform, glm::value_ptr(ov1Transform));
+            bgfx::setUniform(uOverlayFlags, glm::value_ptr(ovFlags));
+            bgfx::setUniform(uCameraUp, glm::value_ptr(camLocalUp));
+
+            const glm::vec4 materialFlags(prim.alphaCutoff, prim.unlit ? 1.0f : 0.0f,
+                                          prim.alphaBlend ? 1.0f : 0.0f, 0.0f);
+            bgfx::setUniform(uMaterialFlags, glm::value_ptr(materialFlags));
+
+            uint64_t state =
+                BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | BGFX_STATE_DEPTH_TEST_LESS | BGFX_STATE_MSAA;
+            state |= prim.alphaBlend ? BGFX_STATE_BLEND_ALPHA : BGFX_STATE_WRITE_Z;
+
+            if (!prim.doubleSided) {
+                const double det = glm::determinant(glm::dmat3(prim.modelToEcef));
+                state |= (det < 0.0) ? BGFX_STATE_CULL_CCW : BGFX_STATE_CULL_CW;
+            }
+
+            bgfx::setState(state);
+            if (prim.alphaBlend) {
+                const float distance = glm::length(glm::vec3(modelRteFloat[3]));
+                bgfx::submit(kBlendView, tileProgram, static_cast<uint32_t>(distance));
+            } else {
+                bgfx::submit(kMainView, tileProgram);
+            }
+            ++drawCalls;
+        }
+    };
+
 
     asyncSystem.dispatchMainThreadTasks();
 
@@ -836,9 +939,10 @@ bool GlobeViewer::Impl::renderFrame() {
 
         lastRenderedTiles = viewUpdate.tilesToRenderThisFrame;
 
-        const glm::dvec3 camPosEcef         = camera.getPositionEcef();
-        const bgfx::TextureHandle whiteTex  = pRendererResources->getFallbackWhiteTexture();
-        const bgfx::TextureHandle normalTex = pRendererResources->getFallbackNormalTexture();
+        groundVersion = 0x9E3779B97F4A7C15ull * (lastRenderedTiles.size() + 1);
+        for (const auto& pTile : lastRenderedTiles) {
+            groundVersion ^= reinterpret_cast<uintptr_t>(pTile.get()) * 0xff51afd7ed558ccdull;
+        }
 
         for (const Cesium3DTilesSelection::Tile::ConstPointer& pTile : viewUpdate.tilesToRenderThisFrame) {
             if (!pTile) {
@@ -856,82 +960,27 @@ bool GlobeViewer::Impl::renderFrame() {
             }
 
             ++renderedTiles;
-
-            const auto& ov0 = pResources->rasterOverlays[0];
-            const auto& ov1 = pResources->rasterOverlays[1];
-            const glm::vec4 ov0Transform(ov0.translation, ov0.scale);
-            const glm::vec4 ov1Transform(ov1.translation, ov1.scale);
-            const glm::vec4 ovFlags(ov0.active ? 1.0f : 0.0f, ov1.active ? 1.0f : 0.0f,
-                                    static_cast<float>(camera.getAltitudeMeters()), config.lighting.fogDensity);
-
-            auto resolveTex = [&](int32_t idx, bgfx::TextureHandle fallback) {
-                if (idx >= 0 && static_cast<size_t>(idx) < pResources->textures.size() &&
-                    bgfx::isValid(pResources->textures[static_cast<size_t>(idx)])) {
-                    return pResources->textures[static_cast<size_t>(idx)];
-                }
-                return fallback;
-            };
-
-            for (const cesium_bgfx::BgfxPrimitiveRenderResource& prim : pResources->primitives) {
-                if (!bgfx::isValid(prim.vbh)) {
-                    continue;
-                }
-
-                // Relative-to-Eye (RTE) origin rebasing in double precision BEFORE float cast!
-                glm::dmat4 modelRte = prim.modelToEcef;
-                modelRte[3]         = glm::dvec4(glm::dvec3(modelRte[3]) - camPosEcef, 1.0);
-                const glm::mat4 modelRteFloat(modelRte);
-
-                bgfx::setTransform(glm::value_ptr(modelRteFloat));
-                bgfx::setVertexBuffer(0, prim.vbh);
-                if (bgfx::isValid(prim.ibh)) {
-                    bgfx::setIndexBuffer(prim.ibh);
-                }
-
-                bgfx::setTexture(0, uTexColor, resolveTex(prim.baseColorTexIndex, whiteTex));
-                bgfx::setTexture(1, uTexMR, resolveTex(prim.metallicRoughnessTexIndex, whiteTex));
-                bgfx::setTexture(2, uTexNorm, resolveTex(prim.normalTexIndex, normalTex));
-                bgfx::setTexture(3, uTexEmis, resolveTex(prim.emissiveTexIndex, whiteTex));
-                bgfx::setTexture(4, uTexOv0, ov0.active ? ov0.texture : whiteTex);
-                bgfx::setTexture(5, uTexOv1, ov1.active ? ov1.texture : whiteTex);
-
-                const glm::vec4 pbrFactors(prim.metallicFactor, prim.roughnessFactor, prim.normalScale,
-                                           (prim.normalTexIndex >= 0) ? 1.0f : 0.0f);
-                const glm::vec4 emissiveFactor(prim.emissiveFactor, 0.0f);
-
-                bgfx::setUniform(uBaseColorFactor, glm::value_ptr(prim.baseColorFactor));
-                bgfx::setUniform(uPbrFactors, glm::value_ptr(pbrFactors));
-                bgfx::setUniform(uEmissiveFactor, glm::value_ptr(emissiveFactor));
-                bgfx::setUniform(uSunDirIntensity, glm::value_ptr(sunDirIntensity));
-                bgfx::setUniform(uSunColorAmbient, glm::value_ptr(sunColorAmbient));
-                bgfx::setUniform(uOv0Transform, glm::value_ptr(ov0Transform));
-                bgfx::setUniform(uOv1Transform, glm::value_ptr(ov1Transform));
-                bgfx::setUniform(uOverlayFlags, glm::value_ptr(ovFlags));
-                bgfx::setUniform(uCameraUp, glm::value_ptr(camLocalUp));
-
-                const glm::vec4 materialFlags(prim.alphaCutoff, prim.unlit ? 1.0f : 0.0f,
-                                              prim.alphaBlend ? 1.0f : 0.0f, 0.0f);
-                bgfx::setUniform(uMaterialFlags, glm::value_ptr(materialFlags));
-
-                uint64_t state =
-                    BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | BGFX_STATE_DEPTH_TEST_LESS | BGFX_STATE_MSAA;
-                state |= prim.alphaBlend ? BGFX_STATE_BLEND_ALPHA : BGFX_STATE_WRITE_Z;
-
-                if (!prim.doubleSided) {
-                    const double det = glm::determinant(glm::dmat3(prim.modelToEcef));
-                    state |= (det < 0.0) ? BGFX_STATE_CULL_CCW : BGFX_STATE_CULL_CW;
-                }
-
-                bgfx::setState(state);
-                if (prim.alphaBlend) {
-                    const float distance = glm::length(glm::vec3(modelRteFloat[3]));
-                    bgfx::submit(kBlendView, tileProgram, static_cast<uint32_t>(distance));
-                } else {
-                    bgfx::submit(kMainView, tileProgram);
-                }
-                ++drawCalls;
-            }
+            drawResources(pResources);
         }
+    }
+
+    // Entities: sync with the manager, draw, then standalone models with the tile program.
+    entityRenderer.update(
+        entityManager,
+        [this](double lonDeg, double latDeg) -> std::optional<double> {
+            if (lastRenderedTiles.empty()) {
+                return std::nullopt;
+            }
+            // A ray straight down from above the highest terrain.
+            constexpr double kTop = 12000.0;
+            const auto distance   = TilePicker::castRay(vectormath::toEcef({lonDeg, latDeg, kTop}),
+                                                        -vectormath::surfaceNormal(lonDeg, latDeg), lastRenderedTiles);
+            return distance ? std::optional<double>(kTop - *distance) : std::nullopt;
+        },
+        groundVersion);
+    entityRenderer.render(kVectorView, camera, viewportW, viewportH, width, height);
+    for (const BgfxTileRenderResources* pModel : entityRenderer.modelsToDraw()) {
+        drawResources(pModel);
     }
 
     // HUD overlay via bgfx debug text.
@@ -949,6 +998,15 @@ bool GlobeViewer::Impl::renderFrame() {
             0, 2, 0x0a, "Pick [%s]: Lat %.5f, Lon %.5f, H %.1fm | FeatureID: %lld | Props: %zu",
             lastPick.hitGeometry ? "Mesh" : "WGS84", lastPick.latitudeDeg, lastPick.longitudeDeg,
             lastPick.heightMeters, static_cast<long long>(lastPick.featureId), lastPick.metadata.size());
+    }
+    if (!lastPick.entityId.empty()) {
+        bgfx::dbgTextPrintf(0, 5, 0x0e, "Entity: %s | %s | %zu properties", lastPick.entityId.c_str(),
+                            lastPick.entityName.c_str(), lastPick.metadata.size());
+    }
+    if (entityRenderer.stats().entities > 0) {
+        bgfx::dbgTextPrintf(0, 6, 0x08, "Entities: %u | Vector draws: %u%s", entityRenderer.stats().entities,
+                            entityRenderer.stats().drawCalls,
+                            entityRenderer.stats().pending > 0 ? " | building..." : "");
     }
     // Help line from the bindings in effect (first binding of each action).
     {
@@ -1058,6 +1116,52 @@ bool GlobeViewer::Impl::renderFrame() {
     return true;
 }
 
+PickResult GlobeViewer::Impl::pickAt(double mouseX, double mouseY, uint32_t viewportW, uint32_t viewportH) {
+    PickResult result = TilePicker::pick(camera, mouseX, mouseY, viewportW, viewportH, lastRenderedTiles);
+    const auto hit = EntityPicker::pick(camera, mouseX, mouseY, viewportW, viewportH, entityRenderer.pickShapes());
+    if (!hit) {
+        return result;
+    }
+    // An entity behind the terrain / tiles is not under the cursor.
+    const double tileDistance = result.hit && result.hitGeometry
+                                    ? glm::length(result.positionEcef - camera.getPositionEcef())
+                                    : std::numeric_limits<double>::infinity();
+    if (hit->distanceMeters > tileDistance * 1.002 + 2.0) {
+        return result;
+    }
+    result.hit         = true;
+    result.hitGeometry = true;
+    result.pTile       = nullptr;
+    result.featureId   = -1;
+    result.positionEcef = hit->positionEcef;
+    const LonLatHeight position = vectormath::fromEcef(hit->positionEcef);
+    result.longitudeDeg = position.lonDeg;
+    result.latitudeDeg  = position.latDeg;
+    result.heightMeters = position.heightMeters;
+    result.entityId     = hit->id;
+    result.metadata.clear();
+    if (const auto entity = entityManager.getEntity(hit->id)) {
+        result.entityName = entity->name;
+        result.metadata   = entity->properties;
+        if (!entity->description.empty()) {
+            result.metadata.emplace_back("description", entity->description);
+        }
+    }
+    return result;
+}
+
+void GlobeViewer::Impl::publishPick(const PickResult& result) {
+    std::function<void(const PickResult&)> callback;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        sharedLastPick = result;
+        callback       = pickCallback;
+    }
+    if (callback) {
+        callback(result);
+    }
+}
+
 void GlobeViewer::Impl::shutdown() {
     if (!initialized) {
         return;
@@ -1068,6 +1172,7 @@ void GlobeViewer::Impl::shutdown() {
     destroyTileset();
     adaptiveQuality.reset();
 
+    entityRenderer.shutdown();
     pRendererResources->shutdownGpuResources();
     skyRenderer.shutdown();
 
@@ -1252,6 +1357,49 @@ void GlobeViewer::setCameraView(const GlobeCamera::View& view) {
     }
     std::lock_guard<std::mutex> lock(_impl->mutex);
     _impl->pendingView = view;
+}
+
+EntityManager& GlobeViewer::entities() noexcept { return _impl->entityManager; }
+
+EntityId GlobeViewer::addEntity(Entity entity) { return _impl->entityManager.addEntity(std::move(entity)); }
+
+bool GlobeViewer::removeEntity(const EntityId& id) { return _impl->entityManager.removeEntity(id); }
+
+void GlobeViewer::clearEntities() { _impl->entityManager.clearEntities(); }
+
+bool GlobeViewer::setEntityVisible(const EntityId& id, bool visible) {
+    return _impl->entityManager.setEntityVisible(id, visible);
+}
+
+VectorSourceResult GlobeViewer::addVectorSource(const VectorSource& source) {
+    return _impl->entityManager.addVectorSource(source);
+}
+
+size_t GlobeViewer::removeVectorSource(const std::string& layerId) {
+    return _impl->entityManager.removeVectorSource(layerId);
+}
+
+bool GlobeViewer::setVectorSourceVisible(const std::string& layerId, bool visible) {
+    return _impl->entityManager.setVectorSourceVisible(layerId, visible);
+}
+
+PickResult GlobeViewer::lastPick() const {
+    std::lock_guard<std::mutex> lock(_impl->mutex);
+    return _impl->sharedLastPick;
+}
+
+void GlobeViewer::setPickCallback(std::function<void(const PickResult&)> callback) {
+    std::lock_guard<std::mutex> lock(_impl->mutex);
+    _impl->pickCallback = std::move(callback);
+}
+
+PickResult GlobeViewer::pick(double mouseX, double mouseY) {
+    const WindowSize size = _impl->window->size();
+    const PickResult result =
+        _impl->pickAt(mouseX, mouseY, std::max(1u, size.width), std::max(1u, size.height));
+    _impl->lastPick = result;
+    _impl->publishPick(result);
+    return result;
 }
 
 GlobeCamera& GlobeViewer::camera() noexcept { return _impl->camera; }
