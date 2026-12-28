@@ -18,12 +18,11 @@
 #include <cesium_bgfx/BgfxPrepareRendererResources.h>
 #include <cesium_bgfx/HardwareProbe.h>
 #include <cesium_bgfx/GlobeViewer.h>
+#include <cesium_bgfx/InputController.h>
 #include <cesium_bgfx/SkyRenderer.h>
 #include <cesium_bgfx/ThreadPoolTaskProcessor.h>
 #include <cesium_bgfx/TilePicker.h>
-
-#define GLFW_INCLUDE_NONE
-#include <GLFW/glfw3.h>
+#include <cesium_bgfx/Window.h>
 
 #include <algorithm>
 #include <atomic>
@@ -135,8 +134,9 @@ void logPickResult(const PickResult& pick) {
 }  // namespace
 
 struct GlobeViewer::Impl {
-    explicit Impl(GlobeViewerConfig cfg)
-        : config(std::move(cfg)),
+    Impl(GlobeViewerConfig cfg, std::shared_ptr<Window> win)
+        : window(std::move(win)),
+          config(std::move(cfg)),
           pTaskProcessor(std::make_shared<ThreadPoolTaskProcessor>(config.hardware.workerThreads)),
           asyncSystem(pTaskProcessor) {}
 
@@ -153,8 +153,10 @@ struct GlobeViewer::Impl {
     void armScreenshot();
     bool apply(GlobeViewerConfig next);
     bool restartGraphics(GlobeViewerConfig next);
-    void handleHotkeys(GLFWwindow* window);
+    void handleActions();
+    void sampleSurface(double deltaTime);
 
+    std::shared_ptr<Window> window;
     GlobeViewerConfig config;
     BgfxContext bgfxContext;
     SkyRenderer skyRenderer;
@@ -183,10 +185,11 @@ struct GlobeViewer::Impl {
     std::shared_ptr<CesiumUtility::CreditSystem> pCreditSystem;
     std::unique_ptr<Cesium3DTilesSelection::Tileset> tileset;
     GlobeCamera camera;
+    InputController input{camera};
     std::unique_ptr<AdaptiveQualityController> adaptiveQuality;
 
     // Thread safety: the render thread (the one that calls initialize() /
-    // renderFrame()) owns bgfx, GLFW and all state below. Other threads only
+    // renderFrame()) owns bgfx, the window and all state below. Other threads only
     // touch what `mutex` guards: `config` (writes), pendingConfig,
     // pendingView and cameraSnapshot. `lifecycleMutex` keeps initialize() and
     // shutdown() from running while a setter decides what to do.
@@ -215,15 +218,11 @@ struct GlobeViewer::Impl {
     // Settings change requested from inside a frame (hotkeys), applied at the
     // start of the next one.
     std::optional<GlobeViewerConfig> pendingConfig;
-    bool prevHotkey[8]  = {};
     uint32_t windowedWidth  = 0;
     uint32_t windowedHeight = 0;
 
     PickResult lastPick;
-    bool prevPKey      = false;
-    bool prevLeftClick = false;
-    double pressMouseX = 0.0;
-    double pressMouseY = 0.0;
+    double surfaceSampleTimer = 0.0;
     std::vector<Cesium3DTilesSelection::Tile::ConstPointer> lastRenderedTiles;
 };
 
@@ -381,8 +380,8 @@ void GlobeViewer::Impl::makeAdaptive() {
     double targetFps = config.quality.adaptive.targetFps;
     if (targetFps <= 0.0) {
         targetFps = 60.0;
-        if (const GLFWvidmode* mode = glfwGetVideoMode(glfwGetPrimaryMonitor())) {
-            targetFps = std::clamp(static_cast<double>(mode->refreshRate), 30.0, 144.0);
+        if (window && window->refreshRate() > 0.0) {
+            targetFps = std::clamp(window->refreshRate(), 30.0, 144.0);
         }
     }
     if (!config.display.vsync && config.display.maxFps > 0) {
@@ -485,6 +484,9 @@ bool GlobeViewer::Impl::apply(GlobeViewerConfig next) {
         makeAdaptive();
     }
 
+    if (next.controls != old.controls) {
+        input.setSettings(next.controls);
+    }
     if (next.camera != old.camera) {
         camera.setTarget(next.camera.longitudeDeg, next.camera.latitudeDeg, next.camera.targetHeight,
                          next.camera.distance, next.camera.headingDeg, next.camera.pitchDeg);
@@ -517,8 +519,12 @@ bool GlobeViewer::Impl::restartGraphics(GlobeViewerConfig next) {
 }
 
 bool GlobeViewer::Impl::initialize() {
-    // 1. Initialize GLFW window and bgfx graphics context.
-    if (!bgfxContext.init(config)) {
+    // 1. Initialize the bgfx graphics context on the application's window.
+    if (!window) {
+        std::fprintf(stderr, "GlobeViewer needs a Window.\n");
+        return false;
+    }
+    if (!bgfxContext.init(config, *window)) {
         return false;
     }
     if (config.hardware.rendererType != bgfx::RendererType::Count && bgfx::getRendererType() != config.hardware.rendererType) {
@@ -578,7 +584,7 @@ bool GlobeViewer::Impl::initialize() {
     // 5. Set up double-precision WGS84 globe camera.
     camera.setTarget(config.camera.longitudeDeg, config.camera.latitudeDeg, config.camera.targetHeight,
                      config.camera.distance, config.camera.headingDeg, config.camera.pitchDeg);
-    camera.attachToWindow(bgfxContext.getWindow());
+    input.setSettings(config.controls);
 
     makeAdaptive();
 
@@ -596,23 +602,19 @@ bool GlobeViewer::Impl::initialize() {
     return true;
 }
 
-void GlobeViewer::Impl::handleHotkeys(GLFWwindow* window) {
-    // Edge-triggered: returns true once per key press.
-    int slot = 0;
-    auto pressed = [&](int key) {
-        const bool down = glfwGetKey(window, key) == GLFW_PRESS;
-        const bool edge = down && !prevHotkey[slot];
-        prevHotkey[slot++] = down;
-        return edge;
-    };
-    const bool fKey = pressed(GLFW_KEY_F);
-    const bool vKey = pressed(GLFW_KEY_V);
-    const bool cKey = pressed(GLFW_KEY_C);
-    const bool k0   = pressed(GLFW_KEY_0);
-    const bool k1   = pressed(GLFW_KEY_1);
-    const bool k2   = pressed(GLFW_KEY_2);
-    const bool k3   = pressed(GLFW_KEY_3);
-    const bool k4   = pressed(GLFW_KEY_4);
+// Settings toggles bound to keys (see ControlSettings); each fires once per press.
+void GlobeViewer::Impl::handleActions() {
+    const bool fKey = input.consume(ControlAction::ToggleFullscreen);
+    const bool vKey = input.consume(ControlAction::ToggleVsync);
+    const bool cKey = input.consume(ControlAction::ToggleDiskCache);
+    const bool k0   = input.consume(ControlAction::QualityAuto);
+    const bool k1   = input.consume(ControlAction::QualityLow);
+    const bool k2   = input.consume(ControlAction::QualityMedium);
+    const bool k3   = input.consume(ControlAction::QualityHigh);
+    const bool k4   = input.consume(ControlAction::QualityUltra);
+    if (!(fKey || vKey || cKey || k0 || k1 || k2 || k3 || k4)) {
+        return;
+    }
 
     GlobeViewerConfig next;
     bool changed;
@@ -661,12 +663,56 @@ void GlobeViewer::Impl::handleHotkeys(GLFWwindow* window) {
     }
 }
 
+// Tells the camera where the surface is, from the tiles on screen: its height
+// around the view centre (for grabbing and zooming toward a pixel) and straight
+// below it (for collision detection). A few times a second is plenty.
+void GlobeViewer::Impl::sampleSurface(double deltaTime) {
+    surfaceSampleTimer += deltaTime;
+    if (surfaceSampleTimer < 0.1) {
+        return;
+    }
+    surfaceSampleTimer = 0.0;
+
+    const auto& ellipsoid = CesiumGeospatial::Ellipsoid::WGS84;
+    const ControlSettings& controls = input.settings();
+    const double altitude           = camera.getAltitudeMeters();
+    const glm::dvec3 position       = camera.getPositionEcef();
+
+    if (lastRenderedTiles.empty()) {
+        camera.setSurfaceHeightBelow(std::nullopt);
+        return;
+    }
+
+    // Terrain is a rounding error from far away.
+    if (altitude > 200000.0) {
+        camera.setGroundHeight(0.0);
+    } else if (const auto distance = TilePicker::castRay(position, camera.getForwardEcef(), lastRenderedTiles)) {
+        if (const auto carto = ellipsoid.cartesianToCartographic(position + camera.getForwardEcef() * *distance)) {
+            camera.setGroundHeight(carto->height);
+        }
+    }
+
+    camera.setSurfaceHeightBelow(std::nullopt);
+    if (controls.enabled && controls.enableCollisionDetection && altitude < controls.collisionCheckHeight) {
+        // Look down from above the camera, so a camera already under the
+        // surface is found too.
+        const glm::dvec3 up    = camera.getLocalUpEcef();
+        const double probe     = 100.0 + 0.2 * altitude;
+        const glm::dvec3 start = position + up * probe;
+        if (const auto distance = TilePicker::castRay(start, -up, lastRenderedTiles)) {
+            if (const auto carto = ellipsoid.cartesianToCartographic(start - up * *distance)) {
+                camera.setSurfaceHeightBelow(carto->height);
+            }
+        }
+    }
+}
+
 bool GlobeViewer::Impl::renderFrame() {
     if (gSignalQuit.load() || quitRequested.load()) {
         return false;
     }
     // Settings queued by other threads (or hotkeys) are applied here, on the
-    // render thread, where bgfx and GLFW may be used.
+    // render thread, where bgfx and the window may be used.
     {
         std::optional<GlobeViewerConfig> queuedConfig;
         std::optional<GlobeCamera::View> queuedView;
@@ -682,76 +728,69 @@ bool GlobeViewer::Impl::renderFrame() {
             camera.setView(*queuedView);
         }
     }
-    if (glfwWindowShouldClose(bgfxContext.getWindow())) {
-        return false;
-    }
-    glfwPollEvents();
-    GLFWwindow* window = bgfxContext.getWindow();
-    if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS) {
-        glfwSetWindowShouldClose(window, GLFW_TRUE);
+    // Window events go to the input controller (and tell us about a close).
+    if (!window->pumpEvents(input)) {
         return false;
     }
 
-    if (config.runtimeHotkeys) {
-        handleHotkeys(window);
+    // Cursor positions are in window coordinates, which differ from
+    // framebuffer pixels on scaled (HiDPI) displays.
+    const WindowSize windowSize = window->size();
+    const uint32_t viewportW    = std::max(1u, windowSize.width);
+    const uint32_t viewportH    = std::max(1u, windowSize.height);
+    input.setViewport(viewportW, viewportH);
+
+    if (input.consume(ControlAction::Quit)) {
+        return false;
     }
+    handleActions();
 
     const auto now         = std::chrono::steady_clock::now();
     const double deltaTime = std::chrono::duration<double>(now - lastFrameTime).count();
     lastFrameTime          = now;
 
-    // Interactive sun controls: [ / ] for azimuth, - / = for elevation
-    std::unique_lock<std::mutex> sunLock(mutex);
-    if (glfwGetKey(window, GLFW_KEY_LEFT_BRACKET) == GLFW_PRESS) {
-        config.lighting.sunAzimuthDeg -= 45.0 * deltaTime;
+    // Interactive sun controls
+    {
+        std::lock_guard<std::mutex> sunLock(mutex);
+        if (input.isActive(ControlAction::SunAzimuthDecrease)) {
+            config.lighting.sunAzimuthDeg -= 45.0 * deltaTime;
+        }
+        if (input.isActive(ControlAction::SunAzimuthIncrease)) {
+            config.lighting.sunAzimuthDeg += 45.0 * deltaTime;
+        }
+        if (input.isActive(ControlAction::SunElevationDecrease)) {
+            config.lighting.sunElevationDeg = std::max(2.0, config.lighting.sunElevationDeg - 30.0 * deltaTime);
+        }
+        if (input.isActive(ControlAction::SunElevationIncrease)) {
+            config.lighting.sunElevationDeg = std::min(89.0, config.lighting.sunElevationDeg + 30.0 * deltaTime);
+        }
     }
-    if (glfwGetKey(window, GLFW_KEY_RIGHT_BRACKET) == GLFW_PRESS) {
-        config.lighting.sunAzimuthDeg += 45.0 * deltaTime;
-    }
-    if (glfwGetKey(window, GLFW_KEY_MINUS) == GLFW_PRESS) {
-        config.lighting.sunElevationDeg = std::max(2.0, config.lighting.sunElevationDeg - 30.0 * deltaTime);
-    }
-    if (glfwGetKey(window, GLFW_KEY_EQUAL) == GLFW_PRESS) {
-        config.lighting.sunElevationDeg = std::min(89.0, config.lighting.sunElevationDeg + 30.0 * deltaTime);
-    }
-    sunLock.unlock();
 
     bgfxContext.handleResizeIfNeeded();
     const uint32_t width  = bgfxContext.getWidth();
     const uint32_t height = bgfxContext.getHeight();
 
-    camera.update(window, deltaTime, width, height);
+    input.update(deltaTime);
+    sampleSurface(deltaTime);
 
-    // Picking trigger: 'P' key or quick Left-Click (release within 4px of press)
-    double curMouseX = 0.0, curMouseY = 0.0;
-    glfwGetCursorPos(window, &curMouseX, &curMouseY);
-
-    const bool pKey      = (glfwGetKey(window, GLFW_KEY_P) == GLFW_PRESS);
-    const bool leftClick = (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS);
-    bool triggerPick     = (pKey && !prevPKey);
-    if (leftClick && !prevLeftClick) {
-        pressMouseX = curMouseX;
-        pressMouseY = curMouseY;
-    } else if (!leftClick && prevLeftClick) {
-        const double dx = curMouseX - pressMouseX;
-        const double dy = curMouseY - pressMouseY;
-        if ((dx * dx + dy * dy) < 16.0) {
-            triggerPick = true;
-        }
-    }
-    prevPKey      = pKey;
-    prevLeftClick = leftClick;
-
-    if (triggerPick) {
-        // Cursor positions are in window coordinates, which differ from
-        // framebuffer pixels on scaled (HiDPI) displays.
-        int windowWidth  = 0;
-        int windowHeight = 0;
-        glfwGetWindowSize(window, &windowWidth, &windowHeight);
-        lastPick = cesium_bgfx::TilePicker::pick(
-            camera, curMouseX, curMouseY, static_cast<uint32_t>(std::max(1, windowWidth)),
-            static_cast<uint32_t>(std::max(1, windowHeight)), lastRenderedTiles);
+    if (input.consume(ControlAction::Pick)) {
+        lastPick = TilePicker::pick(camera, input.cursorX(), input.cursorY(), viewportW, viewportH,
+                                    lastRenderedTiles);
         logPickResult(lastPick);
+    }
+    if (input.consume(ControlAction::FlyTo)) {
+        const PickResult hit =
+            TilePicker::pick(camera, input.cursorX(), input.cursorY(), viewportW, viewportH, lastRenderedTiles);
+        if (hit.hit) {
+            // Centre on the point and move closer to it.
+            GlobeCamera::View view = camera.getView();
+            view.longitudeDeg       = hit.longitudeDeg;
+            view.latitudeDeg        = hit.latitudeDeg;
+            view.targetHeightMeters = hit.heightMeters;
+            view.distanceMeters     = std::min(view.distanceMeters, std::max(view.distanceMeters * 0.4, 50.0));
+            camera.setGroundHeight(hit.heightMeters);
+            camera.flyTo(view, input.settings().flyToDuration);
+        }
     }
 
     // Compute sun direction in ECEF around camera's local ENU frame.
@@ -911,13 +950,54 @@ bool GlobeViewer::Impl::renderFrame() {
             lastPick.hitGeometry ? "Mesh" : "WGS84", lastPick.latitudeDeg, lastPick.longitudeDeg,
             lastPick.heightMeters, static_cast<long long>(lastPick.featureId), lastPick.metadata.size());
     }
-    bgfx::dbgTextPrintf(
-        0, 3, 0x08, "LMB=Pan | RMB=Orbit | Scroll=Zoom | Click/P=Pick | [/] & -/==Sun | R=Reset | ESC=Quit");
-    if (config.runtimeHotkeys) {
-        bgfx::dbgTextPrintf(0, 4, 0x08,
-                            "F=Fullscreen:%s V=VSync:%s C=DiskCache:%s 0-4=Quality(Auto,Low..Ultra) | %ux MSAA",
-                            config.display.fullscreen ? "on" : "off", config.display.vsync ? "on" : "off",
-                            config.hardware.diskCache.enabled ? "on" : "off", bgfxContext.getMsaaSamples());
+    // Help line from the bindings in effect (first binding of each action).
+    {
+        const ControlSettings& controls = input.settings();
+        const auto firstBinding         = [&](ControlAction action) {
+            const ActionControl& control = controls[action];
+            if (!controls.enabled || !control.enabled) {
+                return std::string();
+            }
+            for (const InputBinding& binding : control.bindings) {
+                if (binding.kind != InputBinding::Kind::None) {
+                    return toString(binding);
+                }
+            }
+            return std::string();
+        };
+        std::string help;
+        const auto add = [&](ControlAction action, const char* label) {
+            const std::string key = firstBinding(action);
+            if (!key.empty()) {
+                help += (help.empty() ? "" : " | ") + key + "=" + label;
+            }
+        };
+        add(ControlAction::Spin, "Spin");
+        add(ControlAction::Zoom, "Zoom");
+        add(ControlAction::Tilt, "Tilt");
+        add(ControlAction::Look, "Look");
+        add(ControlAction::FlyTo, "FlyTo");
+        add(ControlAction::ResetView, "Home");
+        add(ControlAction::Pick, "Pick");
+        add(ControlAction::SunAzimuthDecrease, "Sun");
+        add(ControlAction::Quit, "Quit");
+        bgfx::dbgTextPrintf(0, 3, 0x08, "%s", help.c_str());
+
+        std::string toggles;
+        const auto addToggle = [&](ControlAction action, const char* label, bool on) {
+            const std::string key = firstBinding(action);
+            if (!key.empty()) {
+                toggles += (toggles.empty() ? "" : " ") + key + "=" + label + ":" + (on ? "on" : "off");
+            }
+        };
+        addToggle(ControlAction::ToggleFullscreen, "Fullscreen", config.display.fullscreen);
+        addToggle(ControlAction::ToggleVsync, "VSync", config.display.vsync);
+        addToggle(ControlAction::ToggleDiskCache, "DiskCache", config.hardware.diskCache.enabled);
+        const std::string quality = firstBinding(ControlAction::QualityAuto);
+        if (!quality.empty()) {
+            toggles += (toggles.empty() ? "" : " ") + quality + "..=Quality(Auto,Low..Ultra)";
+        }
+        bgfx::dbgTextPrintf(0, 4, 0x08, "%s | %ux MSAA", toggles.c_str(), bgfxContext.getMsaaSamples());
     }
 
     // Data providers (Cesium ion, Google) require their attribution on screen.
@@ -1022,7 +1102,8 @@ void GlobeViewer::Impl::shutdown() {
     bgfxContext.shutdown();
 }
 
-GlobeViewer::GlobeViewer(GlobeViewerConfig config) : _impl(std::make_unique<Impl>(std::move(config))) {}
+GlobeViewer::GlobeViewer(GlobeViewerConfig config, std::shared_ptr<Window> window)
+    : _impl(std::make_unique<Impl>(std::move(config), std::move(window))) {}
 
 GlobeViewer::~GlobeViewer() { shutdown(); }
 
@@ -1144,6 +1225,18 @@ bool GlobeViewer::setScreenshot(const ScreenshotSettings& screenshot) {
     return change([&](GlobeViewerConfig& c) { c.screenshot = screenshot; });
 }
 
+bool GlobeViewer::setControls(const ControlSettings& controls) {
+    return change([&](GlobeViewerConfig& c) { c.controls = controls; });
+}
+
+bool GlobeViewer::setActionEnabled(ControlAction action, bool enabled) {
+    return change([&](GlobeViewerConfig& c) { c.controls.setEnabled(action, enabled); });
+}
+
+bool GlobeViewer::bindAction(ControlAction action, std::vector<InputBinding> bindings) {
+    return change([&](GlobeViewerConfig& c) { c.controls.bind(action, std::move(bindings)); });
+}
+
 GlobeCamera::View GlobeViewer::cameraView() const {
     std::lock_guard<std::mutex> lock(_impl->mutex);
     return _impl->cameraSnapshot;
@@ -1162,5 +1255,7 @@ void GlobeViewer::setCameraView(const GlobeCamera::View& view) {
 }
 
 GlobeCamera& GlobeViewer::camera() noexcept { return _impl->camera; }
+
+InputController& GlobeViewer::input() noexcept { return _impl->input; }
 
 }  // namespace cesium_bgfx

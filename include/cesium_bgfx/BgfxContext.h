@@ -8,9 +8,9 @@
 #include <string>
 #include <utility>
 
-struct GLFWwindow;
-
 namespace cesium_bgfx {
+
+class Window;
 
 class CESIUM_BGFX_API BgfxContext {
 public:
@@ -20,24 +20,23 @@ public:
     BgfxContext(const BgfxContext&) = delete;
     BgfxContext& operator=(const BgfxContext&) = delete;
 
-    // Creates the window and initializes bgfx from the display, quality and
-    // hardware sections of the config.
-    bool init(const GlobeViewerConfig& config);
+    // Initializes bgfx to draw into `window` (which must outlive the context)
+    // from the display, quality and hardware sections of the config.
+    bool init(const GlobeViewerConfig& config, Window& window);
 
     void shutdown();
 
     void handleResizeIfNeeded();
 
-    // Applies title, resizable, vsync, fullscreen, monitor and size to the
-    // running window (maxFps is read by the caller's frame loop). The window
-    // is not recreated.
+    // Applies vsync here and passes title, resizable, fullscreen, monitor and
+    // size on to the window (maxFps is read by the caller's frame loop).
     void applyDisplay(const DisplaySettings& display);
 
     // Changes MSAA (clamped to GPU support) and anisotropic filtering after
     // init. Resets the swap chain.
     void reconfigure(uint32_t msaaSamples, bool anisotropicFiltering);
 
-    GLFWwindow* getWindow() const noexcept { return _window; }
+    Window* getWindow() const noexcept { return _window; }
     uint32_t getWidth() const noexcept { return _width; }
     uint32_t getHeight() const noexcept { return _height; }
     bool isInitialized() const noexcept { return _bgfxInitialized; }
@@ -62,9 +61,7 @@ private:
 
     std::string _shaderDirectory;
     DisplaySettings _display{};
-    int _windowedX = 100;
-    int _windowedY = 100;
-    GLFWwindow* _window = nullptr;
+    Window* _window = nullptr;
     uint32_t _width = 0;
     uint32_t _height = 0;
     // Device-global flags only. Per-surface flags such as MSAA live on

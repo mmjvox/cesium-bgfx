@@ -7,12 +7,15 @@
 #include <glm/mat4x4.hpp>
 #include <glm/vec3.hpp>
 
-struct GLFWwindow;
+#include <cstdint>
+#include <optional>
 
 namespace cesium_bgfx {
 
-// Double-precision WGS84 globe camera with smooth orbit, pan, and exponential zoom.
-// Produces Relative-to-Eye (RTE) view matrices and altitude-adaptive near/far planes.
+// Double-precision WGS84 globe camera that orbits a look-at point. Provides the
+// motions behind the mouse controls (spin, zoom toward a point, tilt, look,
+// fly-to) and produces Relative-to-Eye (RTE) view matrices and altitude-adaptive
+// near/far planes. It does not read input itself: see InputController.
 class CESIUM_BGFX_API GlobeCamera {
 public:
     GlobeCamera();
@@ -35,14 +38,66 @@ public:
         double pitchDeg = 0.0;
     };
 
-    // Moves the camera without changing the pose the 'R' key resets to.
+    // Moves the camera without changing the pose ResetView returns to.
     void setView(const View& view);
     View getView() const noexcept;
+    // The pose set by setTarget(): where ResetView flies back to.
+    View homeView() const noexcept;
 
-    void attachToWindow(GLFWwindow* window);
+    // Limits and collision handling (set from ControlSettings).
+    struct Limits {
+        double minDistanceMeters = 5.0;
+        double maxDistanceMeters = 40000000.0;
+        bool collisionDetection = true;
+        double collisionClearanceMeters = 2.0;
+        double collisionCheckHeightMeters = 15000.0;
+    };
+    void setLimits(const Limits& limits);
+    const Limits& getLimits() const noexcept { return _limits; }
 
-    // Process continuous keyboard input and update camera ECEF pose.
-    void update(GLFWwindow* window, double deltaTimeSeconds, uint32_t viewportWidth, uint32_t viewportHeight);
+    // --- Surface knowledge, fed by the viewer from the loaded tiles ---------
+    // Height (m above the ellipsoid) of the surface around the view centre.
+    // Grabbing and zooming toward a pixel intersect the ray with the ellipsoid
+    // raised by this much.
+    void setGroundHeight(double heightMeters) noexcept { _groundHeight = heightMeters; }
+    double getGroundHeight() const noexcept { return _groundHeight; }
+    // Height of the surface straight below the camera, if known. The camera is
+    // kept above it when collision detection is on.
+    void setSurfaceHeightBelow(std::optional<double> heightMeters) noexcept { _surfaceHeightBelow = heightMeters; }
+
+    // Point where the ray through a pixel meets the ellipsoid raised by
+    // `heightMeters` (ECEF), or nothing if it misses.
+    std::optional<glm::dvec3> pickEllipsoid(
+        double mouseX,
+        double mouseY,
+        uint32_t viewportWidth,
+        uint32_t viewportHeight,
+        double heightMeters) const noexcept;
+
+    // --- Motions (each applies at once) -------------------------------------
+    // Turns the whole camera about the Earth's centre: spinning the globe.
+    void rotateAboutGlobe(const glm::dvec3& axis, double angleRad);
+    // Orbits around `pivot` (default: the look-at point). A positive heading
+    // change turns the view clockwise seen from above; a positive pitch change
+    // raises the view direction. Cannot tilt above the horizon.
+    void orbit(const std::optional<glm::dvec3>& pivot, double deltaHeadingRad, double deltaPitchRad);
+    // Turns the view in place. Same signs as orbit().
+    void look(double deltaHeadingRad, double deltaPitchRad);
+    // Moves toward (factor < 1) or away from (factor > 1) `toward`, or the
+    // look-at point if empty, scaling the orbit distance by `factor`.
+    void zoom(const std::optional<glm::dvec3>& toward, double factor);
+    // Slides the look-at point along the ground, relative to the heading.
+    // Arguments are angles (radians of arc on the globe).
+    void panGround(double right, double forward);
+
+    // --- Animation ----------------------------------------------------------
+    // Smoothly moves to `view`; 0 seconds jumps. Any new flyTo replaces it.
+    void flyTo(const View& view, double durationSeconds);
+    void cancelFlight() noexcept { _flight.reset(); }
+    bool isFlying() const noexcept { return _flight.has_value(); }
+
+    // Advances the flight and keeps the camera above the surface.
+    void update(double deltaTimeSeconds);
 
     // Double-precision ECEF pose
     const glm::dvec3& getPositionEcef() const noexcept { return _positionEcef; }
@@ -83,15 +138,13 @@ public:
         uint32_t viewportWidth,
         uint32_t viewportHeight) const;
 
-    // Input handlers (invoked by GLFW callbacks)
-    void onMouseButton(int button, int action, int mods);
-    void onCursorPos(double x, double y);
-    void onScroll(double yOffset);
-
 private:
-    // Slide the target along the ground, relative to the current heading.
-    // Arguments are angles (radians of arc on the globe).
     void moveTarget(double right, double forward);
+    glm::dvec3 targetEcef() const;
+    // Sets the pose from a look-at point, a view direction and a distance.
+    void setPose(const glm::dvec3& targetEcef, const glm::dvec3& forwardEcef, double distanceMeters);
+    void rotateView(const glm::dvec3& pivot, double deltaHeadingRad, double deltaPitchRad, double pitchCeilingRad);
+    void applyCollision();
     void recomputePose();
     void updateNearFarPlanes();
 
@@ -116,7 +169,7 @@ private:
     double _nearPlane = 1.0;
     double _farPlane = 1000000.0;
 
-    // Initial state for reset ('R' key)
+    // Initial state for ResetView
     double _initLonDeg = -122.4194;
     double _initLatDeg = 37.7749;
     double _initHeight = 0.0;
@@ -124,12 +177,17 @@ private:
     double _initHeadingDeg = 0.0;
     double _initPitchDeg = -45.0;
 
-    // Mouse interaction state
-    bool _panning = false;
-    bool _orbiting = false;
-    double _lastMouseX = 0.0;
-    double _lastMouseY = 0.0;
-    bool _hasLastMouse = false;
+    Limits _limits{};
+    double _groundHeight = 0.0;
+    std::optional<double> _surfaceHeightBelow;
+
+    struct Flight {
+        View from;
+        View to;
+        double duration = 1.0;
+        double elapsed = 0.0;
+    };
+    std::optional<Flight> _flight;
 };
 
 } // namespace cesium_bgfx

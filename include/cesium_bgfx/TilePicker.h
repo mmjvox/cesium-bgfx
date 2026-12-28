@@ -8,6 +8,7 @@
 #include <glm/vec3.hpp>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -35,6 +36,14 @@ public:
         double mouseY,
         uint32_t viewportWidth,
         uint32_t viewportHeight,
+        const std::vector<Cesium3DTilesSelection::Tile::ConstPointer>& renderedTiles);
+
+    // Distance (metres) along a ray to the nearest triangle of the rendered
+    // tiles, or nothing if it hits none. Cheap enough to call a few times per
+    // second: tiles the ray misses are skipped by their bounding volumes.
+    static std::optional<double> castRay(
+        const glm::dvec3& originEcef,
+        const glm::dvec3& directionEcef,
         const std::vector<Cesium3DTilesSelection::Tile::ConstPointer>& renderedTiles);
 };
 

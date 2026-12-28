@@ -1,6 +1,8 @@
 // Drives a live GlobeViewer through every kind of run-time settings change.
 // Needs a window and a GPU (and CESIUM_ION_TOKEN for real tiles), so ctest
 // does not run it. Exit code 0 = every step passed.
+#include "SdlWindow.h"
+
 #include <cesium_bgfx/GlobeViewer.h>
 
 #include <cstdio>
@@ -42,7 +44,11 @@ int main() {
     }
     config.quality.maximumScreenSpaceError = 16.0;
 
-    GlobeViewer viewer(config);
+    auto window = SdlWindow::create(config.display);
+    if (!window) {
+        return 1;
+    }
+    GlobeViewer viewer(config, window);
     if (!viewer.initialize()) {
         std::fprintf(stderr, "initialize failed\n");
         return 1;

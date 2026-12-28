@@ -1,7 +1,9 @@
 #include <cesium_bgfx/TilePicker.h>
 #include <cesium_bgfx/BgfxPrepareRendererResources.h>
 
+#include <Cesium3DTiles/BoundingVolume.h>
 #include <CesiumGeometry/IntersectionTests.h>
+#include <CesiumGeometry/OrientedBoundingBox.h>
 #include <CesiumGeometry/Ray.h>
 #include <CesiumGeospatial/Cartographic.h>
 #include <CesiumGeospatial/Ellipsoid.h>
@@ -69,32 +71,35 @@ void extractMetadataProperties(
 
 } // namespace
 
-PickResult TilePicker::pick(
-    const GlobeCamera& camera,
-    double mouseX,
-    double mouseY,
-    uint32_t viewportWidth,
-    uint32_t viewportHeight,
+namespace {
+
+struct TileHit {
+    bool hit = false;
+    bool hitGeometry = false;
+    double distanceSq = std::numeric_limits<double>::max();
+    glm::dvec3 position{0.0};
+    const Cesium3DTilesSelection::Tile* pTile = nullptr;
+    int64_t featureId = -1;
+    int32_t propertyTable = -1;
+};
+
+// True unless the ray provably misses the tile's bounding volume (grown a
+// little: content can poke out of it).
+bool mayHitTile(const CesiumGeometry::Ray& ray, const Cesium3DTilesSelection::Tile& tile) {
+    const auto& contentVolume = tile.getContentBoundingVolume();
+    const Cesium3DTiles::BoundingVolume& volume = contentVolume ? *contentVolume : tile.getBoundingVolume();
+    const CesiumGeometry::OrientedBoundingBox box = Cesium3DTiles::getOrientedBoundingBoxFromBoundingVolume(volume);
+    const CesiumGeometry::OrientedBoundingBox grown(box.getCenter(), box.getHalfAxes() * 1.1);
+    return CesiumGeometry::IntersectionTests::rayOBBParametric(ray, grown).has_value();
+}
+
+// Nearest triangle hit among the tiles, in double precision.
+TileHit raycastTiles(
+    const CesiumGeometry::Ray& worldRay,
     const std::vector<Cesium3DTilesSelection::Tile::ConstPointer>& renderedTiles) {
-
-    PickResult result;
-
-    glm::dvec3 rayOrigin(0.0);
-    glm::dvec3 rayDir(0.0, 0.0, -1.0);
-    camera.screenToRay(
-        mouseX,
-        mouseY,
-        viewportWidth,
-        viewportHeight,
-        rayOrigin,
-        rayDir);
-
-    const CesiumGeometry::Ray worldRay(rayOrigin, rayDir);
-
-    double bestDistSq = std::numeric_limits<double>::max();
-    const Cesium3DTilesSelection::Tile* bestTile = nullptr;
-    int64_t bestFeatureId = -1;
-    int32_t bestPropertyTable = -1;
+    TileHit best;
+    const glm::dvec3 rayOrigin = worldRay.getOrigin();
+    const glm::dvec3 rayDir = worldRay.getDirection();
 
     for (const Cesium3DTilesSelection::Tile::ConstPointer& pTile : renderedTiles) {
         if (!pTile) {
@@ -108,6 +113,9 @@ PickResult TilePicker::pick(
         const auto* pResources =
             static_cast<const BgfxTileRenderResources*>(pRenderContent->getRenderResources());
         if (!pResources) {
+            continue;
+        }
+        if (!mayHitTile(worldRay, *pTile)) {
             continue;
         }
 
@@ -155,21 +163,68 @@ PickResult TilePicker::pick(
                     glm::dvec3(prim.modelToEcef * glm::dvec4(*localHit, 1.0));
                 const glm::dvec3 delta = worldHit - rayOrigin;
                 const double distSq = glm::dot(delta, delta);
-                if (distSq < bestDistSq) {
-                    bestDistSq = distSq;
-                    result.hit = true;
-                    result.hitGeometry = true;
-                    result.positionEcef = worldHit;
-                    bestTile = pTile.get();
-                    bestPropertyTable = pickData.propertyTableIndex;
-                    if (i0 < pickData.featureIds.size()) {
-                        bestFeatureId = pickData.featureIds[i0];
-                    } else {
-                        bestFeatureId = -1;
-                    }
+                if (distSq < best.distanceSq) {
+                    best.distanceSq = distSq;
+                    best.hit = true;
+                    best.hitGeometry = true;
+                    best.position = worldHit;
+                    best.pTile = pTile.get();
+                    best.propertyTable = pickData.propertyTableIndex;
+                    best.featureId = i0 < pickData.featureIds.size() ? pickData.featureIds[i0] : -1;
                 }
             }
         }
+    }
+    return best;
+}
+
+} // namespace
+
+std::optional<double> TilePicker::castRay(
+    const glm::dvec3& originEcef,
+    const glm::dvec3& directionEcef,
+    const std::vector<Cesium3DTilesSelection::Tile::ConstPointer>& renderedTiles) {
+    if (glm::dot(directionEcef, directionEcef) < 1e-12) {
+        return std::nullopt;
+    }
+    const TileHit hit = raycastTiles(
+        CesiumGeometry::Ray(originEcef, glm::normalize(directionEcef)), renderedTiles);
+    if (!hit.hit) {
+        return std::nullopt;
+    }
+    return std::sqrt(hit.distanceSq);
+}
+
+PickResult TilePicker::pick(
+    const GlobeCamera& camera,
+    double mouseX,
+    double mouseY,
+    uint32_t viewportWidth,
+    uint32_t viewportHeight,
+    const std::vector<Cesium3DTilesSelection::Tile::ConstPointer>& renderedTiles) {
+
+    PickResult result;
+
+    glm::dvec3 rayOrigin(0.0);
+    glm::dvec3 rayDir(0.0, 0.0, -1.0);
+    camera.screenToRay(
+        mouseX,
+        mouseY,
+        viewportWidth,
+        viewportHeight,
+        rayOrigin,
+        rayDir);
+
+    const CesiumGeometry::Ray worldRay(rayOrigin, rayDir);
+
+    const TileHit tileHit = raycastTiles(worldRay, renderedTiles);
+    const Cesium3DTilesSelection::Tile* bestTile = tileHit.pTile;
+    const int64_t bestFeatureId = tileHit.featureId;
+    const int32_t bestPropertyTable = tileHit.propertyTable;
+    if (tileHit.hit) {
+        result.hit = true;
+        result.hitGeometry = true;
+        result.positionEcef = tileHit.position;
     }
 
     // Fall back to WGS84 ellipsoid intersection if no tile triangle was hit.

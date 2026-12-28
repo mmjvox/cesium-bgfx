@@ -3,35 +3,44 @@
 #include <cesium_bgfx/GlobeViewerConfig.h>
 #include <cesium_bgfx/Export.h>
 #include <cesium_bgfx/GlobeCamera.h>
+#include <cesium_bgfx/InputController.h>
+#include <cesium_bgfx/Window.h>
 
 #include <functional>
 #include <memory>
+#include <vector>
 
 namespace cesium_bgfx {
 
-// High-level entry point: owns the window, bgfx, the 3D Tiles streaming
-// pipeline, sky, camera and HUD. Minimal use:
+// High-level entry point: owns bgfx, the 3D Tiles streaming pipeline, sky,
+// camera, input handling and HUD, and draws into a Window that the application
+// provides (the library itself uses no windowing library). Minimal use:
 //
 //     cesium_bgfx::GlobeViewerConfig config;
-//     config.tilesetUrl = "https://example.com/tileset.json";
-//     return cesium_bgfx::GlobeViewer(config).run();
+//     config.source.tilesetUrl = "https://example.com/tileset.json";
+//     auto window = std::make_shared<MyWindow>(config.display);   // a Window
+//     return cesium_bgfx::GlobeViewer(config, window).run();
 //
 // For an application-owned loop, call initialize(), then renderFrame() until
 // it returns false, then shutdown() (also done by the destructor).
 class CESIUM_BGFX_API GlobeViewer {
 public:
-    explicit GlobeViewer(GlobeViewerConfig config = {});
+    // `window` must be created from config.display by the caller (size, title,
+    // fullscreen, ...); the viewer keeps it alive and, when display settings
+    // change, asks it to apply them (Window::applyDisplay).
+    GlobeViewer(GlobeViewerConfig config, std::shared_ptr<Window> window);
     ~GlobeViewer();
 
     GlobeViewer(const GlobeViewer&) = delete;
     GlobeViewer& operator=(const GlobeViewer&) = delete;
 
-    // Creates the window and all GPU/streaming resources. Returns false (after
+    // Creates all GPU/streaming resources on the window. Returns false (after
     // printing the reason to stderr) on failure.
     bool initialize();
 
-    // Polls input and renders one frame. Returns false once the viewer should
-    // close (window closed, Esc, requestQuit(), or screenshot taken).
+    // Pumps the window's events (Window::pumpEvents) and renders one frame.
+    // Returns false once the viewer should close (window closed, Quit action,
+    // requestQuit(), or screenshot taken).
     bool renderFrame();
 
     // initialize() if needed, loop renderFrame(), shutdown().
@@ -62,13 +71,13 @@ public:
     // stores the values.
     //
     // Each setter changes only what differs from the current settings:
-    //   lighting, camera view, FPS cap ... applied at once
+    //   lighting, camera view, FPS cap, controls ... applied at once
     //   quality: screen-space error, descendant limit ... on the live tileset
     //            MSAA, anisotropy, vsync, fullscreen, size, title ... on the live window
     //            overlay detail ... overlay is re-created
     //   hardware: threads, tile loads, cache budget ... on the live pools
     //             disk cache ... tileset is re-created (tiles reload from the cache)
-    //             renderer / GPU ... graphics are restarted (new window)
+    //             renderer / GPU ... graphics are restarted (same window)
     //   source: tileset or overlay ... tileset / overlay is re-created
     // If a queued graphics restart fails, renderFrame() returns false.
 
@@ -84,6 +93,12 @@ public:
     bool setDisplay(const DisplaySettings& display);
     bool setSource(const DataSourceSettings& source);
     bool setLighting(const LightingSettings& lighting);
+    // Keyboard and mouse controls: see ControlSettings. Takes effect on the
+    // next frame; a drag in progress is dropped.
+    bool setControls(const ControlSettings& controls);
+    // Shorthands that change one action of the current controls.
+    bool setActionEnabled(ControlAction action, bool enabled);
+    bool bindAction(ControlAction action, std::vector<InputBinding> bindings);
     // Arms (or, with an empty path, cancels) a screenshot-and-exit.
     bool setScreenshot(const ScreenshotSettings& screenshot);
 
@@ -92,8 +107,9 @@ public:
     GlobeCamera::View cameraView() const;
     void setCameraView(const GlobeCamera::View& view);
 
-    // The live camera. Render thread only.
+    // The live camera and input controller. Render thread only.
     GlobeCamera& camera() noexcept;
+    InputController& input() noexcept;
 
 private:
     bool change(const std::function<void(GlobeViewerConfig&)>& mutate);

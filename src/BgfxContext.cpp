@@ -1,21 +1,6 @@
 #include <cesium_bgfx/BgfxContext.h>
 
-#define GLFW_INCLUDE_NONE
-#include <GLFW/glfw3.h>
-
-#if defined(_WIN32)
-#define GLFW_EXPOSE_NATIVE_WIN32
-#include <GLFW/glfw3native.h>
-#elif defined(__APPLE__)
-#define GLFW_EXPOSE_NATIVE_COCOA
-#include <GLFW/glfw3native.h>
-#else
-#define GLFW_EXPOSE_NATIVE_X11
-#if defined(GLFW_VERSION_MINOR) && (GLFW_VERSION_MINOR >= 4)
-#define GLFW_EXPOSE_NATIVE_WAYLAND
-#endif
-#include <GLFW/glfw3native.h>
-#endif
+#include <cesium_bgfx/Window.h>
 
 #include <bimg/bimg.h>
 #include <bx/file.h>
@@ -28,10 +13,6 @@
 namespace cesium_bgfx {
 
 namespace {
-
-void glfwErrorCallback(int error, const char* description) {
-    std::fprintf(stderr, "[GLFW Error %d] %s\n", error, description);
-}
 
 // Writes bgfx::requestScreenShot captures as PNG; everything else is default.
 struct ScreenshotCallback final : public bgfx::CallbackI {
@@ -107,28 +88,6 @@ uint32_t pickMsaaSamples(uint32_t requested, bgfx::TextureFormat::Enum depthForm
     return 1;
 }
 
-// Wayland gives clients no window position.
-void getWindowPos(GLFWwindow* window, int& x, int& y) {
-#if defined(GLFW_VERSION_MINOR) && (GLFW_VERSION_MINOR >= 4)
-    if (glfwGetPlatform() == GLFW_PLATFORM_WAYLAND) {
-        return;
-    }
-#endif
-    glfwGetWindowPos(window, &x, &y);
-}
-
-GLFWmonitor* pickMonitor(int32_t index) {
-    int count = 0;
-    GLFWmonitor** monitors = glfwGetMonitors(&count);
-    if (index >= 0 && index < count) {
-        return monitors[index];
-    }
-    if (index >= 0) {
-        std::fprintf(stderr, "Monitor %d not found; using the primary monitor.\n", index);
-    }
-    return glfwGetPrimaryMonitor();
-}
-
 } // namespace
 
 BgfxContext::BgfxContext() : _shaderDirectory(CESIUM_BGFX_DEFAULT_SHADER_DIR) {}
@@ -137,11 +96,9 @@ BgfxContext::~BgfxContext() {
     shutdown();
 }
 
-bool BgfxContext::init(const GlobeViewerConfig& config) {
+bool BgfxContext::init(const GlobeViewerConfig& config, Window& window) {
     const DisplaySettings& display = config.display;
     const uint32_t msaaSamples = config.quality.msaaSamples;
-    uint32_t width = display.width;
-    uint32_t height = display.height;
 
     _resetFlags = 0;
     if (display.vsync) {
@@ -151,60 +108,12 @@ bool BgfxContext::init(const GlobeViewerConfig& config) {
         _resetFlags |= BGFX_RESET_MAXANISOTROPY;
     }
 
-    glfwSetErrorCallback(glfwErrorCallback);
-
-    if (!glfwInit()) {
-        std::fprintf(stderr, "Failed to initialize GLFW.\n");
-        return false;
-    }
-
-    // bgfx manages its own graphics context (OpenGL / Vulkan / Metal / D3D11).
-    glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-    glfwWindowHint(GLFW_RESIZABLE, display.resizable ? GLFW_TRUE : GLFW_FALSE);
-
-    GLFWmonitor* monitor = nullptr;
-    if (display.fullscreen) {
-        monitor = pickMonitor(display.monitorIndex);
-        if (monitor) {
-            const GLFWvidmode* mode = glfwGetVideoMode(monitor);
-            if (mode && (width == 0 || height == 0)) {
-                width = static_cast<uint32_t>(mode->width);
-                height = static_cast<uint32_t>(mode->height);
-            }
-            if (mode) {
-                glfwWindowHint(GLFW_REFRESH_RATE, mode->refreshRate);
-            }
-        } else {
-            std::fprintf(stderr, "No monitor available for fullscreen; using a window.\n");
-        }
-    }
-    if (width == 0 || height == 0) {
-        width = 1920;
-        height = 1080;
-    }
-
-    _window = glfwCreateWindow(
-        static_cast<int>(width),
-        static_cast<int>(height),
-        display.title.c_str(),
-        monitor,
-        nullptr);
-    if (!_window) {
-        std::fprintf(stderr, "Failed to create GLFW window.\n");
-        glfwTerminate();
-        return false;
-    }
-
+    _window = &window;
     _display = display;
-    if (!display.fullscreen) {
-        getWindowPos(_window, _windowedX, _windowedY);
-    }
 
-    int fbWidth = 0;
-    int fbHeight = 0;
-    glfwGetFramebufferSize(_window, &fbWidth, &fbHeight);
-    _width = fbWidth > 0 ? static_cast<uint32_t>(fbWidth) : width;
-    _height = fbHeight > 0 ? static_cast<uint32_t>(fbHeight) : height;
+    const WindowSize size = window.size();
+    _width = size.framebufferWidth > 0 ? size.framebufferWidth : (display.width > 0 ? display.width : 1920);
+    _height = size.framebufferHeight > 0 ? size.framebufferHeight : (display.height > 0 ? display.height : 1080);
 
     // Run bgfx in single-threaded mode on the main thread to avoid
     // window-system thread affinity issues (especially with X11/OpenGL).
@@ -228,32 +137,22 @@ bool BgfxContext::init(const GlobeViewerConfig& config) {
     _msaaSamples = msaaSamples >= 4 ? 4 : msaaSamples;
     _swapChain.flags = msaaSwapChainFlag(_msaaSamples);
 
-#if defined(_WIN32)
-    _swapChain.nwh = glfwGetWin32Window(_window);
-#elif defined(__APPLE__)
-    _swapChain.nwh = glfwGetCocoaWindow(_window);
-#else
-#if defined(GLFW_VERSION_MINOR) && (GLFW_VERSION_MINOR >= 4)
-    if (glfwGetPlatform() == GLFW_PLATFORM_WAYLAND) {
-        init.platformData.type = bgfx::NativeWindowHandleType::Wayland;
-        _swapChain.ndt = glfwGetWaylandDisplay();
-        _swapChain.nwh = glfwGetWaylandWindow(_window);
-    } else
-#endif
-    {
-        init.platformData.type = bgfx::NativeWindowHandleType::Default;
-        _swapChain.ndt = glfwGetX11Display();
-        _swapChain.nwh = reinterpret_cast<void*>(
-            static_cast<uintptr_t>(glfwGetX11Window(_window)));
+    const NativeWindowHandle handle = window.nativeHandle();
+    if (!handle.window) {
+        std::fprintf(stderr, "The window has no native handle.\n");
+        _window = nullptr;
+        return false;
     }
-#endif
+    init.platformData.type = handle.kind == NativeWindowHandle::Kind::Wayland
+                                 ? bgfx::NativeWindowHandleType::Wayland
+                                 : bgfx::NativeWindowHandleType::Default;
+    _swapChain.ndt = handle.display;
+    _swapChain.nwh = handle.window;
     init.swapChain = _swapChain;
 
     if (!bgfx::init(init)) {
         std::fprintf(stderr, "Failed to initialize bgfx.\n");
-        glfwDestroyWindow(_window);
         _window = nullptr;
-        glfwTerminate();
         return false;
     }
 
@@ -291,23 +190,13 @@ void BgfxContext::shutdown() {
         bgfx::shutdown();
         _bgfxInitialized = false;
     }
-    if (_window) {
-        glfwDestroyWindow(_window);
-        _window = nullptr;
-        glfwTerminate();
-    }
+    _window = nullptr;
 }
 
 void BgfxContext::applyDisplay(const DisplaySettings& d) {
     if (!_window) {
         _display = d;
         return;
-    }
-    if (d.title != _display.title) {
-        glfwSetWindowTitle(_window, d.title.c_str());
-    }
-    if (d.resizable != _display.resizable) {
-        glfwSetWindowAttrib(_window, GLFW_RESIZABLE, d.resizable ? GLFW_TRUE : GLFW_FALSE);
     }
     if (d.vsync != _display.vsync) {
         if (d.vsync) {
@@ -321,33 +210,7 @@ void BgfxContext::applyDisplay(const DisplaySettings& d) {
             bgfx::setViewMode(0, bgfx::ViewMode::Sequential);
         }
     }
-
-    const bool sizeChanged = d.width != _display.width || d.height != _display.height;
-    const bool modeChanged =
-        d.fullscreen != _display.fullscreen ||
-        (d.fullscreen && (d.monitorIndex != _display.monitorIndex || sizeChanged)) ||
-        (!d.fullscreen && sizeChanged);
-    if (modeChanged) {
-        if (d.fullscreen) {
-            if (!_display.fullscreen) {
-                getWindowPos(_window, _windowedX, _windowedY);
-            }
-            if (GLFWmonitor* monitor = pickMonitor(d.monitorIndex)) {
-                const GLFWvidmode* mode = glfwGetVideoMode(monitor);
-                const int w = d.width != 0 ? static_cast<int>(d.width) : (mode ? mode->width : 1920);
-                const int h = d.height != 0 ? static_cast<int>(d.height) : (mode ? mode->height : 1080);
-                glfwSetWindowMonitor(_window, monitor, 0, 0, w, h, mode ? mode->refreshRate : GLFW_DONT_CARE);
-            }
-        } else {
-            const int w = d.width != 0 ? static_cast<int>(d.width) : 1920;
-            const int h = d.height != 0 ? static_cast<int>(d.height) : 1080;
-            if (_display.fullscreen) {
-                glfwSetWindowMonitor(_window, nullptr, _windowedX, _windowedY, w, h, GLFW_DONT_CARE);
-            } else {
-                glfwSetWindowSize(_window, w, h);
-            }
-        }
-    }
+    _window->applyDisplay(_display, d);
     _display = d;
     // The new framebuffer size is picked up by handleResizeIfNeeded().
 }
@@ -373,16 +236,13 @@ void BgfxContext::handleResizeIfNeeded() {
         return;
     }
 
-    int fbWidth = 0;
-    int fbHeight = 0;
-    glfwGetFramebufferSize(_window, &fbWidth, &fbHeight);
-
-    if (fbWidth <= 0 || fbHeight <= 0) {
+    const WindowSize size = _window->size();
+    if (size.framebufferWidth == 0 || size.framebufferHeight == 0) {
         return;
     }
 
-    const auto newWidth = static_cast<uint32_t>(fbWidth);
-    const auto newHeight = static_cast<uint32_t>(fbHeight);
+    const uint32_t newWidth = size.framebufferWidth;
+    const uint32_t newHeight = size.framebufferHeight;
 
     if (newWidth != _width || newHeight != _height) {
         _width = newWidth;

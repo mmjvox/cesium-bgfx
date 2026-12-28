@@ -34,26 +34,7 @@ FetchContent_Declare(
 FetchContent_MakeAvailable(cesium_native)
 
 # ------------------------------------------------------------------------------
-# 2. GLFW3 (prefer system package, fall back to FetchContent)
-# ------------------------------------------------------------------------------
-find_package(glfw3 3.3 QUIET)
-if(NOT glfw3_FOUND)
-    message(STATUS "System GLFW3 not found; fetching GLFW 3.4 via FetchContent")
-    set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
-    set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-    set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-    set(GLFW_INSTALL OFF CACHE BOOL "" FORCE)
-    FetchContent_Declare(
-        glfw
-        GIT_REPOSITORY https://github.com/glfw/glfw.git
-        GIT_TAG        3.4
-        GIT_SHALLOW    TRUE
-    )
-    FetchContent_MakeAvailable(glfw)
-endif()
-
-# ------------------------------------------------------------------------------
-# 3. bgfx (via git submodule external/bgfx.cmake with shaderc tool enabled)
+# 2. bgfx (via git submodule external/bgfx.cmake with shaderc tool enabled)
 # ------------------------------------------------------------------------------
 set(BGFX_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(BGFX_BUILD_TESTS OFF CACHE BOOL "" FORCE)
@@ -76,7 +57,7 @@ target_compile_definitions(bgfx PRIVATE
 )
 
 # ------------------------------------------------------------------------------
-# 4. Shader Compilation (using bgfx's shaderc)
+# 3. Shader Compilation (using bgfx's shaderc)
 # ------------------------------------------------------------------------------
 set(SHADER_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
 set(SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
@@ -148,7 +129,7 @@ endif()
 add_custom_target(compile_shaders ALL DEPENDS ${ALL_SHADER_OUTPUTS})
 
 # ------------------------------------------------------------------------------
-# 5. Library (static and shared)
+# 4. Library (static and shared)
 # ------------------------------------------------------------------------------
 option(CESIUM_BGFX_BUILD_STATIC "Build the cesium_bgfx static library" ON)
 option(CESIUM_BGFX_BUILD_SHARED "Build the cesium_bgfx shared library" ON)
@@ -159,7 +140,9 @@ set(CESIUM_BGFX_SOURCES
     src/HardwareProbe.cpp
     src/BgfxContext.cpp
     src/BgfxPrepareRendererResources.cpp
+    src/ControlSettings.cpp
     src/GlobeCamera.cpp
+    src/InputController.cpp
     src/GlobeViewer.cpp
     src/SkyRenderer.cpp
     src/ThreadPoolTaskProcessor.cpp
@@ -182,7 +165,6 @@ set(CESIUM_BGFX_PRIVATE_LIBS
     CesiumCurl
     CesiumImage
     bimg
-    glfw
 )
 
 function(cesium_bgfx_configure_library TARGET)
@@ -198,8 +180,7 @@ function(cesium_bgfx_configure_library TARGET)
         PRIVATE ${CESIUM_BGFX_PRIVATE_LIBS}
     )
     if(UNIX AND NOT APPLE)
-        find_package(X11 REQUIRED)
-        target_link_libraries(${TARGET} PRIVATE ${X11_LIBRARIES} pthread dl)
+        target_link_libraries(${TARGET} PRIVATE pthread dl)
     endif()
     add_dependencies(${TARGET} compile_shaders)
     # Only symbols marked CESIUM_BGFX_API are exported from our own code.
@@ -250,11 +231,28 @@ else()
 endif()
 
 # ------------------------------------------------------------------------------
-# 6. Tests
+# 5. Tests
 # ------------------------------------------------------------------------------
 option(CESIUM_BGFX_BUILD_TESTS "Build cesium-bgfx tests" ON)
 if(CESIUM_BGFX_BUILD_TESTS)
     enable_testing()
+
+    # SDL3 is used by the tests only (tests/SdlWindow.h); the library has no
+    # windowing dependency. Prefer a system package, else fetch it.
+    find_package(SDL3 CONFIG QUIET)
+    if(NOT SDL3_FOUND)
+        message(STATUS "System SDL3 not found; fetching SDL3 via FetchContent")
+        set(SDL_TESTS OFF CACHE BOOL "" FORCE)
+        set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
+        set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+        FetchContent_Declare(
+            SDL3
+            GIT_REPOSITORY https://github.com/libsdl-org/SDL.git
+            GIT_TAG        release-3.2.x
+            GIT_SHALLOW    TRUE
+        )
+        FetchContent_MakeAvailable(SDL3)
+    endif()
 
     # Tests link the static library: bgfx is embedded in each cesium_bgfx
     # library, so an executable that also calls bgfx directly must share the
@@ -267,7 +265,7 @@ if(CESIUM_BGFX_BUILD_TESTS)
 
     # Unit test (no window or GPU needed).
     add_executable(camera-test tests/camera_test.cpp)
-    target_link_libraries(camera-test PRIVATE ${CESIUM_BGFX_TEST_TARGET} glfw)
+    target_link_libraries(camera-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})
     add_test(NAME camera COMMAND camera-test)
 
     add_executable(auto-quality-test tests/auto_quality_test.cpp)
@@ -281,13 +279,13 @@ if(CESIUM_BGFX_BUILD_TESTS)
         ${CESIUM_BGFX_TEST_TARGET}
         CesiumCurl
         CesiumImage
-        glfw
+        SDL3::SDL3
     )
     add_executable(thread-safety-test tests/thread_safety_test.cpp)
-    target_link_libraries(thread-safety-test PRIVATE ${CESIUM_BGFX_TEST_TARGET} CesiumCurl CesiumImage glfw)
+    target_link_libraries(thread-safety-test PRIVATE ${CESIUM_BGFX_TEST_TARGET} CesiumCurl CesiumImage SDL3::SDL3)
 
     add_executable(runtime-settings-test tests/runtime_settings_test.cpp)
-    target_link_libraries(runtime-settings-test PRIVATE ${CESIUM_BGFX_TEST_TARGET} CesiumCurl CesiumImage glfw)
+    target_link_libraries(runtime-settings-test PRIVATE ${CESIUM_BGFX_TEST_TARGET} CesiumCurl CesiumImage SDL3::SDL3)
 
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(cesium-bgfx-viewer PRIVATE -Wall -Wextra)

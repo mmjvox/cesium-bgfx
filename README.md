@@ -46,9 +46,29 @@ int main() {
     config.hardware.diskCache.enabled = true;
     config.display.width = 1280;
     config.display.height = 720;
-    return cesium_bgfx::GlobeViewer(config).run();
+    // The application creates the window (see "Windows" below).
+    std::shared_ptr<cesium_bgfx::Window> window = MyWindow::create(config.display);
+    return cesium_bgfx::GlobeViewer(config, window).run();
 }
 ```
+
+### Windows
+
+The library has no windowing dependency: it draws into a `cesium_bgfx::Window`
+that the application implements on top of SDL, Qt, a native window, etc. The
+interface (`include/cesium_bgfx/Window.h`) has four functions:
+
+| Function | Purpose |
+| --- | --- |
+| `nativeHandle()` | HWND / NSWindow / X11 window and display / Wayland surface and display, for bgfx |
+| `size()` | window size (mouse units) and framebuffer size (pixels) |
+| `pumpEvents(InputController&)` | handle pending events once per frame and forward mouse, key and focus events to the input controller; return false when the window should close |
+| `applyDisplay(previous, next)` | apply a changed title, size, fullscreen, monitor or resizable flag at run time (optional) |
+
+`tests/SdlWindow.h` is a complete SDL3 implementation for Windows, macOS, X11 and
+Wayland, including the SDL-to-`Key` mapping. SDL3 is only used by the tests: CMake
+uses a system SDL3 if present and fetches it otherwise, and nothing in
+`src/` or `include/` includes it.
 
 `GlobeViewerConfig` groups the settings by purpose:
 
@@ -102,11 +122,11 @@ never silently does nothing.
 | worker threads | The thread pool grows or shrinks (running tasks finish first) |
 | overlay source or detail | The overlay is re-created |
 | tileset source, disk cache | The tileset is re-created and tiles reload (from the disk cache if enabled) |
-| renderer or GPU | Graphics are restarted with a new window; the camera view is kept |
+| renderer or GPU | Graphics are restarted on the same window; the camera view is kept |
 
 In the viewer, `F` toggles fullscreen, `V` vsync, `C` the disk cache, and `0`-`4`
-choose the quality preset (Auto, Low, Medium, High, Ultra). Turn this off with
-`config.runtimeHotkeys = false`.
+choose the quality preset (Auto, Low, Medium, High, Ultra). These keys, like every
+other control, can be remapped or disabled (see [Controls](#controls)).
 
 ### Choosing settings for the hardware
 
@@ -136,9 +156,10 @@ values win in the viewer: `--sse`, `--msaa` and `--no-aniso` turn off the
 quality auto-detection, and `--loads` and `--cache-mb` turn off the hardware
 auto-tune.
 
-`GlobeViewer` owns the window, bgfx, streaming, camera, sky and HUD. To drive
+`GlobeViewer` owns bgfx, streaming, camera, input, sky and HUD, and draws into the window you pass. To drive
 your own loop, call `initialize()`, then `renderFrame()` until it returns
-false, then `shutdown()`. `camera()` gives access to the camera and `config()`
+false (it pumps the window's events itself), then `shutdown()`. `camera()` and `input()`
+give access to the camera and input controller, and `config()`
 shows the current settings. `tests/viewer_test.cpp` is the same thing behind a
 command-line parser.
 
@@ -179,20 +200,73 @@ Shaders are loaded from the build directory, so the binary is not relocatable.
 
 ## Controls
 
+The defaults follow CesiumJS (`ScreenSpaceCameraController`):
+
 | Input | Action |
 | --- | --- |
-| Left drag, `WASD` / arrows | Pan |
-| Right or middle drag, Shift + left drag | Orbit |
-| Scroll, `Q` / `E` | Zoom |
+| Left drag | Spin: grab the globe and turn it under the cursor |
+| Right drag, wheel | Zoom toward the point under the cursor (drag up = in) |
+| Middle drag, Ctrl + left or right drag | Tilt around the point under the cursor |
+| Shift + left drag | Look around from the camera position |
+| Double click | Fly to the point and move closer (extra) |
+| `R` | Fly back to the initial view (extra) |
+| `WASD` / arrows, `Q` `E` | Pan, zoom out / in (extra) |
 | Left click, `P` | Pick |
 | `[` `]` / `-` `=` | Sun azimuth / elevation |
-| `R` | Reset view |
+| `F` `V` `C`, `0`-`4` | Fullscreen, vsync, disk cache, quality preset |
 | `Esc` | Quit |
+
+Drags keep gliding after release (inertia), the camera cannot sink below the
+loaded surface (collision detection), and zoom, tilt and look are limited like in
+CesiumJS. Touch gestures are not supported.
+
+### Disabling and remapping controls
+
+`config.controls` (`ControlSettings`) maps inputs to actions. Each action has an
+`enabled` flag and a list of bindings (`InputBinding`: mouse drag, wheel, key,
+click or double click, plus exact `Mod::Shift | Mod::Ctrl | Mod::Alt` modifiers).
+It can be changed at any time, from any thread:
+
+```cpp
+using namespace cesium_bgfx;
+
+ControlSettings controls = viewer.config().controls;
+controls.setEnabled(ControlAction::Look, false);                      // switch one off
+controls.bind(ControlAction::Spin, {InputBinding::mouse(MouseButton::Right)});
+controls.addBinding(ControlAction::Zoom, InputBinding::wheel(Mod::Ctrl));
+controls.bind(ControlAction::ResetView, {InputBinding::key(Key::Home)});
+controls.unbind(ControlAction::Quit);
+controls.inertiaSpin = 0.0;          // no glide
+controls.enableCollisionDetection = false;
+viewer.setControls(controls);
+
+viewer.setActionEnabled(ControlAction::Pick, false);   // shorthands
+viewer.bindAction(ControlAction::Tilt, {InputBinding::mouse(MouseButton::Middle)});
+```
+
+`controls.enabled = false` ignores the keyboard and mouse altogether. `reset()` and
+`resetAll()` restore the defaults. The actions are `Spin`, `Zoom`, `Tilt`, `Look`,
+`MoveForward/Backward/Left/Right`, `ZoomIn/Out`, `ResetView`, `FlyTo`, `Pick`,
+`SunAzimuth/Elevation Decrease/Increase`, `ToggleFullscreen/Vsync/DiskCache`,
+`QualityAuto/Low/Medium/High/Ultra` and `Quit`. Drag actions take `Mouse` bindings
+(`Zoom` also `Wheel`); key actions take `Key`; one-shot actions take `Key`,
+`MouseClick` or `MouseDoubleClick`. A binding of another kind is ignored.
+
+Feel settings: `zoomToCursor`, `invertZoomDrag`, `zoomSensitivity`,
+`tiltSensitivity`, `lookSensitivity`, `keyboardSpeed`, `inertiaSpin` and
+`inertiaZoom` (0 = none, as in CesiumJS), `enableCollisionDetection`,
+`collisionClearance`, `collisionCheckHeight`, `minimumZoomDistance`,
+`maximumZoomDistance` and `flyToDuration`.
+
+`InputController` is the class behind this; it can also drive a `GlobeCamera`
+on its own, from any windowing system, through its `on*()` event functions
+(the `Window` implementation forwards them).
 
 ## Known limitations
 
-- The camera orbits a point on the ellipsoid, not on the terrain, so it cannot
-  get close to high ground and can pass below it.
+- Grabbing and zooming toward a pixel use the ellipsoid raised to the surface
+  height near the view centre, so on steep terrain the grabbed point can drift
+  slightly from the cursor. Collision detection only knows the loaded tiles.
 - Only triangle-list primitives are drawn.
 - All textures of a material use the base color texture's UV set.
 - Normal maps are ignored on meshes without tangents.

@@ -2,6 +2,8 @@
 // thread draws frames. Needs a window and a GPU, so ctest does not run it.
 // Exit code 0 = no crash, no hang, and the final state matches the last
 // queued changes.
+#include "SdlWindow.h"
+
 #include <cesium_bgfx/GlobeViewer.h>
 
 #include <atomic>
@@ -20,12 +22,16 @@ int main() {
     config.display.height = 450;
     config.display.vsync = false;
     config.display.maxFps = 240;
-    config.runtimeHotkeys = false;
+    config.controls.enabled = false;
     if (const char* token = std::getenv("CESIUM_ION_TOKEN")) {
         config.source.ionAccessToken = token;
     }
 
-    GlobeViewer viewer(config);
+    auto window = SdlWindow::create(config.display);
+    if (!window) {
+        return 1;
+    }
+    GlobeViewer viewer(config, window);
 
     // Setters before initialize() must be safe too.
     LightingSettings early = viewer.config().lighting;

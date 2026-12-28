@@ -1,5 +1,7 @@
 // Command-line front end for the cesium-bgfx library: parses arguments into an
 // GlobeViewerConfig and hands it to GlobeViewer.
+#include "SdlWindow.h"
+
 #include <cesium_bgfx/GlobeViewer.h>
 
 #include <charconv>
@@ -299,5 +301,9 @@ int main(int argc, char** argv) {
         return parsed == ParseResult::Exit ? 0 : 2;
     }
 
-    return cesium_bgfx::GlobeViewer(config).run();
+    auto window = SdlWindow::create(config.display);
+    if (!window) {
+        return 1;
+    }
+    return cesium_bgfx::GlobeViewer(config, window).run();
 }

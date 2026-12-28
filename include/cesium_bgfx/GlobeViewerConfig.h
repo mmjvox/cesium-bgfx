@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cesium_bgfx/ControlSettings.h>
 #include <cesium_bgfx/Export.h>
 
 #include <bgfx/bgfx.h>
@@ -197,9 +198,10 @@ struct GlobeViewerConfig {
     CameraSettings camera{};
     ScreenshotSettings screenshot{};
 
-    // Keys that change settings at run time: F fullscreen, V vsync, C disk
-    // cache, 0-4 quality (0 = Auto, 1-4 = Low..Ultra).
-    bool runtimeHotkeys = true;
+    // Keyboard and mouse: what each input does, and how the camera feels.
+    // Defaults follow CesiumJS. Every action can be disabled or remapped, also
+    // while running (GlobeViewer::setControls).
+    ControlSettings controls{};
 
     // Install SIGINT / SIGTERM handlers that make GlobeViewer exit cleanly.
     bool handleQuitSignals = false;
