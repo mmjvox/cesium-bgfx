@@ -61,6 +61,33 @@ int main() {
 | `lighting`, `camera` | sun, fog, ambient; initial camera target and view |
 | `screenshot` | capture a PNG once loaded, then exit |
 
+### Choosing settings for the hardware
+
+```cpp
+config.applyQualityPreset(cesium_bgfx::QualityPreset::Auto);
+```
+
+`Auto` does two things:
+
+1. **At start-up**, it reads the CPU thread count, RAM, GPU vendor/device id and
+   framebuffer size (`HardwareProbe`) and picks Low, Medium or High, plus the
+   number of simultaneous tile loads and the tile cache size. Software
+   rasterizers get Low, integrated Intel and mobile GPUs get Medium, discrete
+   GPUs get High, and large displays or little RAM step down a tier. bgfx
+   reports no VRAM size, so this is a guess from the GPU vendor. It never picks
+   Ultra.
+2. **While running**, `AdaptiveQualityController` holds the target frame rate
+   (default: the monitor's refresh rate) by raising the screen-space error when
+   frames are slow and lowering it again when there is room. With vsync on, spare
+   time is invisible, so it probes a sharper step now and then and backs off if
+   that costs frames.
+
+Both parts can be used alone: `config.quality.autoDetect`,
+`config.hardware.autoTune` and `config.quality.adaptive.enabled`. Explicit
+values win in the viewer: `--sse`, `--msaa` and `--no-aniso` turn off the
+quality auto-detection, and `--loads` and `--cache-mb` turn off the hardware
+auto-tune.
+
 `GlobeViewer` owns the window, bgfx, streaming, camera, sky and HUD. To drive
 your own loop, call `initialize()`, then `renderFrame()` until it returns
 false, then `shutdown()`. `camera()` and `config()` give access to the camera

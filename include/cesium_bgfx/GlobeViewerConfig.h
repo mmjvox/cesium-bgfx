@@ -17,7 +17,23 @@ enum class QualityPreset {
     Low,    // weak GPUs / slow links: coarse LOD, no MSAA
     Medium, // balanced
     High,   // default: sharp tiles, 16x MSAA (clamped to GPU support)
-    Ultra   // finest LOD, largest overlay textures; heavy on GPU and network
+    Ultra,  // finest LOD, largest overlay textures; heavy on GPU and network
+    // Pick Low / Medium / High from the detected GPU, display size, CPU and RAM
+    // when the viewer starts, then keep the frame rate on target by adapting
+    // the screen-space error at run time. Never selects Ultra.
+    Auto
+};
+
+// Run-time adaptation of detail to the measured frame rate. Only the
+// screen-space error is adapted: it can change every frame at no cost, unlike
+// MSAA, which needs a swap chain reset.
+struct AdaptiveQualitySettings {
+    bool enabled = false;
+    // Frame rate to hold. 0 = the monitor's refresh rate, clamped to 30-144.
+    double targetFps = 0.0;
+    // Upper bound for the screen-space error. The lower bound is the quality
+    // section's maximumScreenSpaceError.
+    double maxScreenSpaceError = 48.0;
 };
 
 struct CESIUM_BGFX_API QualitySettings {
@@ -39,6 +55,13 @@ struct CESIUM_BGFX_API QualitySettings {
     // How many descendants may load before an ancestor is shown instead.
     uint32_t loadingDescendantLimit = 40;
 
+    // When true, the viewer replaces the values above with a preset chosen
+    // for the detected hardware (see QualityPreset::Auto). Set it back to
+    // false, or change a value after applying, to keep manual values.
+    bool autoDetect = false;
+
+    AdaptiveQualitySettings adaptive{};
+
     static QualitySettings fromPreset(QualityPreset preset) noexcept;
 };
 
@@ -59,6 +82,10 @@ struct HardwareSettings {
     uint32_t workerThreads = 0;
     // Tile requests in flight at once. Raise on fast links, lower on slow ones.
     uint32_t maximumSimultaneousTileLoads = 32;
+
+    // When true, the viewer sizes maximumSimultaneousTileLoads and
+    // maximumCachedBytes from the CPU core count and available RAM at start-up.
+    bool autoTune = false;
 
     // --- Memory ---
     // Budget for tiles kept in RAM/VRAM before unloading unused ones.
@@ -156,8 +183,10 @@ struct GlobeViewerConfig {
     bool handleQuitSignals = false;
 
     // Replaces `quality` with a preset (and returns *this for chaining).
+    // QualityPreset::Auto also turns on hardware.autoTune.
     GlobeViewerConfig& applyQualityPreset(QualityPreset preset) noexcept {
         quality = QualitySettings::fromPreset(preset);
+        hardware.autoTune = (preset == QualityPreset::Auto);
         return *this;
     }
 };

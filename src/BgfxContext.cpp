@@ -280,6 +280,22 @@ void BgfxContext::shutdown() {
     }
 }
 
+void BgfxContext::reconfigure(uint32_t msaaSamples, bool anisotropicFiltering) {
+    if (!_bgfxInitialized) {
+        return;
+    }
+    _msaaSamples = pickMsaaSamples(msaaSamples, _swapChain.formatDepthStencil);
+    _swapChain.flags = msaaSwapChainFlag(_msaaSamples);
+    if (anisotropicFiltering) {
+        _resetFlags |= BGFX_RESET_MAXANISOTROPY;
+    } else {
+        _resetFlags &= ~static_cast<uint32_t>(BGFX_RESET_MAXANISOTROPY);
+    }
+    bgfx::reset(_resetFlags, &_swapChain);
+    bgfx::setViewRect(0, 0, 0, static_cast<uint16_t>(_width), static_cast<uint16_t>(_height));
+    bgfx::setViewMode(0, bgfx::ViewMode::Sequential);
+}
+
 void BgfxContext::handleResizeIfNeeded() {
     if (!_window || !_bgfxInitialized) {
         return;

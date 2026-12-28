@@ -23,6 +23,11 @@ QualitySettings QualitySettings::fromPreset(QualityPreset preset) noexcept {
             break;
         case QualityPreset::High:
             break; // the struct defaults
+        case QualityPreset::Auto:
+            // Starting point only; the viewer resolves it once the GPU is known.
+            q.autoDetect = true;
+            q.adaptive.enabled = true;
+            break;
         case QualityPreset::Ultra:
             q.maximumScreenSpaceError = 4.0;
             q.msaaSamples = 16;

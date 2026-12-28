@@ -155,6 +155,8 @@ option(CESIUM_BGFX_BUILD_SHARED "Build the cesium_bgfx shared library" ON)
 
 set(CESIUM_BGFX_SOURCES
     src/GlobeViewerConfig.cpp
+    src/AdaptiveQuality.cpp
+    src/HardwareProbe.cpp
     src/BgfxContext.cpp
     src/BgfxPrepareRendererResources.cpp
     src/GlobeCamera.cpp
@@ -267,6 +269,10 @@ if(CESIUM_BGFX_BUILD_TESTS)
     add_executable(camera-test tests/camera_test.cpp)
     target_link_libraries(camera-test PRIVATE ${CESIUM_BGFX_TEST_TARGET} glfw)
     add_test(NAME camera COMMAND camera-test)
+
+    add_executable(auto-quality-test tests/auto_quality_test.cpp)
+    target_link_libraries(auto-quality-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})
+    add_test(NAME auto_quality COMMAND auto-quality-test)
 
     # Interactive viewer used to exercise the library end to end. It needs a
     # window, a GPU and (by default) network access, so it is not run by ctest.

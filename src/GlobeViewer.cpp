@@ -13,8 +13,10 @@
 #include <CesiumRasterOverlays/TileMapServiceRasterOverlay.h>
 #include <CesiumUtility/CreditSystem.h>
 #include <bgfx/bgfx.h>
+#include <cesium_bgfx/AdaptiveQuality.h>
 #include <cesium_bgfx/BgfxContext.h>
 #include <cesium_bgfx/BgfxPrepareRendererResources.h>
+#include <cesium_bgfx/HardwareProbe.h>
 #include <cesium_bgfx/GlobeViewer.h>
 #include <cesium_bgfx/SkyRenderer.h>
 #include <cesium_bgfx/ThreadPoolTaskProcessor.h>
@@ -168,6 +170,7 @@ struct GlobeViewer::Impl {
     std::shared_ptr<CesiumUtility::CreditSystem> pCreditSystem;
     std::unique_ptr<Cesium3DTilesSelection::Tileset> tileset;
     GlobeCamera camera;
+    std::unique_ptr<AdaptiveQualityController> adaptiveQuality;
 
     bool initialized = false;
     std::atomic<bool> quitRequested{false};
@@ -207,6 +210,34 @@ bool GlobeViewer::Impl::initialize() {
     // Opaque geometry and sky go to the first view; blended geometry goes to a
     // second one, drawn afterwards from far to near.
     bgfx::setViewMode(kBlendView, bgfx::ViewMode::DepthDescending);
+
+    // Pick settings for the detected hardware (QualityPreset::Auto / autoTune).
+    if (config.quality.autoDetect || config.hardware.autoTune) {
+        const SystemInfo system = HardwareProbe::querySystem();
+        const GpuInfo gpu = HardwareProbe::queryGpu();
+        const HardwareRecommendation rec = HardwareProbe::recommend(
+            system, gpu, static_cast<uint64_t>(bgfxContext.getWidth()) * bgfxContext.getHeight());
+        std::printf("Hardware: %u CPU threads, %.1f GB RAM (%.1f GB free), GPU %s (0x%04x:0x%04x)\n",
+                    system.cpuThreads, static_cast<double>(system.totalRamBytes) / 1.0e9,
+                    static_cast<double>(system.availableRamBytes) / 1.0e9, gpu.vendorName.c_str(),
+                    gpu.vendorId, gpu.deviceId);
+        if (config.quality.autoDetect) {
+            const AdaptiveQualitySettings adaptive = config.quality.adaptive;
+            config.quality = QualitySettings::fromPreset(rec.preset);
+            config.quality.adaptive = adaptive;
+            bgfxContext.reconfigure(config.quality.msaaSamples, config.quality.anisotropicFiltering);
+            static const char* const kNames[] = {"Low", "Medium", "High", "Ultra", "Auto"};
+            std::printf("Auto quality: %s (SSE %.0f, %ux MSAA)\n", kNames[static_cast<int>(rec.preset)],
+                        config.quality.maximumScreenSpaceError, bgfxContext.getMsaaSamples());
+        }
+        if (config.hardware.autoTune) {
+            config.hardware.maximumSimultaneousTileLoads = rec.maximumSimultaneousTileLoads;
+            config.hardware.maximumCachedBytes = rec.maximumCachedBytes;
+            std::printf("Auto tune: %u simultaneous loads, %lld MB tile cache\n",
+                        rec.maximumSimultaneousTileLoads,
+                        static_cast<long long>(rec.maximumCachedBytes / (1024 * 1024)));
+        }
+    }
 
     // 2. Load tile PBR shader program, sky renderer, and uniforms.
     tileProgram = bgfxContext.loadProgram("vs_tile", "fs_tile");
@@ -332,6 +363,24 @@ bool GlobeViewer::Impl::initialize() {
                      config.camera.distance, config.camera.headingDeg, config.camera.pitchDeg);
     camera.attachToWindow(bgfxContext.getWindow());
 
+    // Adaptive detail: hold the target frame rate by tuning the screen-space error.
+    if (config.quality.adaptive.enabled && config.screenshot.path.empty()) {
+        double targetFps = config.quality.adaptive.targetFps;
+        if (targetFps <= 0.0) {
+            targetFps = 60.0;
+            if (const GLFWvidmode* mode = glfwGetVideoMode(glfwGetPrimaryMonitor())) {
+                targetFps = std::clamp(static_cast<double>(mode->refreshRate), 30.0, 144.0);
+            }
+        }
+        if (!config.display.vsync && config.display.maxFps > 0) {
+            targetFps = std::min(targetFps, static_cast<double>(config.display.maxFps));
+        }
+        adaptiveQuality = std::make_unique<AdaptiveQualityController>(
+            config.quality.adaptive, config.quality.maximumScreenSpaceError, targetFps);
+        std::printf("Adaptive quality: target %.0f fps, SSE %.0f-%.0f\n", targetFps,
+                    config.quality.maximumScreenSpaceError, config.quality.adaptive.maxScreenSpaceError);
+    }
+
     homogeneousDepth = bgfx::getCaps()->homogeneousDepth;
     lastFrameTime    = std::chrono::steady_clock::now();
 
@@ -441,6 +490,15 @@ bool GlobeViewer::Impl::renderFrame() {
     asyncSystem.dispatchMainThreadTasks();
 
     if (tileset) {
+        if (adaptiveQuality) {
+            const double previousSse = tileset->getOptions().maximumScreenSpaceError;
+            const double sse = adaptiveQuality->update(deltaTime);
+            if (sse != previousSse) {
+                std::printf("[Adaptive] screen-space error %.1f -> %.1f (avg frame %.1f ms)\n", previousSse, sse,
+                            adaptiveQuality->averageFrameSeconds() * 1000.0);
+                tileset->getOptions().maximumScreenSpaceError = sse;
+            }
+        }
         const std::vector<Cesium3DTilesSelection::ViewState> frustums = {
             camera.createCesiumViewState(width, height)};
 
@@ -553,9 +611,11 @@ bool GlobeViewer::Impl::renderFrame() {
     bgfx::dbgTextPrintf(0, 0, 0x0f, "cesium-bgfx [%s] | Tiles: %u | Draws: %u | Sun Az/El: %.0f / %.0f deg",
                         bgfx::getRendererName(bgfx::getRendererType()), renderedTiles, drawCalls,
                         config.lighting.sunAzimuthDeg, config.lighting.sunElevationDeg);
-    bgfx::dbgTextPrintf(0, 1, 0x07, "Target: (%.4f, %.4f) | Alt: %.1f m | Near/Far: %.2f / %.0f m",
+    bgfx::dbgTextPrintf(0, 1, 0x07, "Target: (%.4f, %.4f) | Alt: %.1f m | Near/Far: %.2f / %.0f m | SSE %.1f",
                         camera.getTargetLongitudeDeg(), camera.getTargetLatitudeDeg(),
-                        camera.getAltitudeMeters(), camera.getNearPlane(), camera.getFarPlane());
+                        camera.getAltitudeMeters(), camera.getNearPlane(), camera.getFarPlane(),
+                        tileset ? tileset->getOptions().maximumScreenSpaceError
+                                : config.quality.maximumScreenSpaceError);
     if (lastPick.hit) {
         bgfx::dbgTextPrintf(
             0, 2, 0x0a, "Pick [%s]: Lat %.5f, Lon %.5f, H %.1fm | FeatureID: %lld | Props: %zu",

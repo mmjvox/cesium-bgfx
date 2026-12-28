@@ -28,6 +28,10 @@ public:
 
     void handleResizeIfNeeded();
 
+    // Changes MSAA (clamped to GPU support) and anisotropic filtering after
+    // init. Resets the swap chain.
+    void reconfigure(uint32_t msaaSamples, bool anisotropicFiltering);
+
     GLFWwindow* getWindow() const noexcept { return _window; }
     uint32_t getWidth() const noexcept { return _width; }
     uint32_t getHeight() const noexcept { return _height; }

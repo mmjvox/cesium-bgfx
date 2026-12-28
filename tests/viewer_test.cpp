@@ -29,7 +29,10 @@ void printUsage(const char* argv0) {
         "  --sun-az <deg>              Sun azimuth (default: 135)\n"
         "  --sun-el <deg>              Sun elevation (default: 42)\n"
         "Quality (--quality is applied first; the others override it):\n"
-        "  --quality <low|medium|high|ultra>  Preset (default: high)\n"
+        "  --quality <low|medium|high|ultra|auto>  Preset (default: high). auto picks by GPU,\n"
+        "                              display, CPU and RAM, then adapts to the frame rate.\n"
+        "  --target-fps <n>            Frame rate the adaptive mode holds (default: monitor refresh)\n"
+        "  --no-adaptive               Keep the screen-space error fixed\n"
         "  --sse <pixels>              Max screen-space error; lower = sharper\n"
         "  --msaa <1|2|4|8|16>         Max MSAA samples (clamped to GPU support)\n"
         "  --no-aniso                  Disable anisotropic filtering\n"
@@ -98,6 +101,8 @@ bool parseQuality(const std::string& name, cesium_bgfx::QualityPreset& out) {
         out = QualityPreset::High;
     } else if (name == "ultra") {
         out = QualityPreset::Ultra;
+    } else if (name == "auto") {
+        out = QualityPreset::Auto;
     } else {
         return false;
     }
@@ -165,12 +170,17 @@ ParseResult parseArgs(int argc, char** argv, cesium_bgfx::GlobeViewerConfig& con
             display.fullscreen = true;
             continue;
         }
+        if (arg == "--no-adaptive") {
+            quality.adaptive.enabled = false;
+            continue;
+        }
         if (arg == "--no-vsync") {
             display.vsync = false;
             continue;
         }
         if (arg == "--no-aniso") {
             quality.anisotropicFiltering = false;
+            quality.autoDetect = false;
             continue;
         }
         if (arg == "--disk-cache") {
@@ -219,19 +229,26 @@ ParseResult parseArgs(int argc, char** argv, cesium_bgfx::GlobeViewerConfig& con
             ok = parseNumber(value, config.screenshot.timeoutSec) && config.screenshot.timeoutSec > 0.0;
         } else if (arg == "--quality") {
             // handled above
+        } else if (arg == "--target-fps") {
+            ok = parseNumber(value, quality.adaptive.targetFps) && quality.adaptive.targetFps > 0.0;
+            quality.adaptive.enabled = true;
         } else if (arg == "--sse") {
             ok = parseNumber(value, quality.maximumScreenSpaceError) && quality.maximumScreenSpaceError > 0.0;
+            quality.autoDetect = false; // an explicit value beats auto-detection
         } else if (arg == "--msaa") {
             ok = parseNumber(value, quality.msaaSamples) && quality.msaaSamples <= 16 &&
                  isPowerOfTwo(quality.msaaSamples);
+            quality.autoDetect = false;
         } else if (arg == "--threads") {
             ok = parseNumber(value, hw.workerThreads);
         } else if (arg == "--loads") {
             ok = parseNumber(value, hw.maximumSimultaneousTileLoads) && hw.maximumSimultaneousTileLoads > 0;
+            hw.autoTune = false;
         } else if (arg == "--cache-mb") {
             int64_t mb = 0;
             ok = parseNumber(value, mb) && mb > 0 && mb <= (INT64_MAX >> 20);
             hw.maximumCachedBytes = mb * 1024 * 1024;
+            hw.autoTune = false;
         } else if (arg == "--renderer") {
             ok = parseRenderer(value, hw.rendererType);
         } else if (arg == "--gpu-vendor") {
