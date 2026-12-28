@@ -36,6 +36,22 @@ add_subdirectory(cesium-bgfx)
 target_link_libraries(my_app PRIVATE cesium_bgfx::static)   # or cesium_bgfx::shared
 ```
 
+```cpp
+#include <cesium_bgfx/GlobeViewer.h>
+
+int main() {
+    cesium_bgfx::AppConfig config;
+    config.tilesetUrl = "file:///path/to/tileset.json";   // or ionAccessToken / ionAssetId
+    return cesium_bgfx::GlobeViewer(config).run();
+}
+```
+
+`GlobeViewer` owns the window, bgfx, streaming, camera, sky and HUD. To drive
+your own loop, call `initialize()`, then `renderFrame()` until it returns
+false, then `shutdown()`. `camera()` and `config()` give access to the camera
+and live settings. `tests/viewer_test.cpp` is the same thing behind a
+command-line parser.
+
 `cesium_bgfx::cesium_bgfx` picks the static library unless `BUILD_SHARED_LIBS`
 is ON. Public headers live in `include/cesium_bgfx/`
 (`#include <cesium_bgfx/BgfxContext.h>`).

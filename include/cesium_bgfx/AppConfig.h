@@ -66,6 +66,9 @@ struct AppConfig {
     double overlayMaximumScreenSpaceError = 1.0;
     int32_t overlayMaximumTextureSize = 4096;
     uint32_t workerThreads = 0; // 0 = auto (std::thread::hardware_concurrency)
+
+    // Install SIGINT / SIGTERM handlers that make GlobeViewer exit cleanly.
+    bool handleQuitSignals = false;
 };
 
 } // namespace cesium_bgfx

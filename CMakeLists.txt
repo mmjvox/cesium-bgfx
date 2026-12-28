@@ -157,6 +157,7 @@ set(CESIUM_BGFX_SOURCES
     src/BgfxContext.cpp
     src/BgfxPrepareRendererResources.cpp
     src/GlobeCamera.cpp
+    src/GlobeViewer.cpp
     src/SkyRenderer.cpp
     src/ThreadPoolTaskProcessor.cpp
     src/TilePicker.cpp
