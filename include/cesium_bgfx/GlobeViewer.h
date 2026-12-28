@@ -4,6 +4,7 @@
 #include <cesium_bgfx/Export.h>
 #include <cesium_bgfx/GlobeCamera.h>
 
+#include <functional>
 #include <memory>
 
 namespace cesium_bgfx {
@@ -44,14 +45,21 @@ public:
     void requestQuit() noexcept;
 
     bool isInitialized() const noexcept;
-    GlobeCamera& camera() noexcept;
 
     // --- Settings ---------------------------------------------------------
-    // The current settings. After QualityPreset::Auto or hardware.autoTune
-    // this holds the values that were chosen. Read-only: change settings with
-    // the setters below, which apply them immediately. Call them from the
-    // thread that calls renderFrame(), between frames. Before initialize()
-    // they just store the values.
+    // Thread safety
+    //   Render thread: the thread that calls initialize() and renderFrame()
+    //   (bgfx and the window must be used from one thread). initialize(),
+    //   renderFrame(), run() and shutdown() belong to it, as does camera().
+    //   Any thread: requestQuit(), isInitialized(), config(), cameraView(),
+    //   setCameraView() and every setter below.
+    //
+    // A setter called from another thread queues the change and returns true
+    // at once; the render thread applies it at the start of its next frame.
+    // Changes queued by several threads combine in order. Called on the render
+    // thread between frames, a setter applies immediately and returns whether
+    // that worked. Before initialize() (or after shutdown()) a setter just
+    // stores the values.
     //
     // Each setter changes only what differs from the current settings:
     //   lighting, camera view, FPS cap ... applied at once
@@ -62,9 +70,13 @@ public:
     //             disk cache ... tileset is re-created (tiles reload from the cache)
     //             renderer / GPU ... graphics are restarted (new window)
     //   source: tileset or overlay ... tileset / overlay is re-created
-    // Return false only if restarting the graphics failed; the viewer is then
-    // closed.
-    const GlobeViewerConfig& config() const noexcept;
+    // If a queued graphics restart fails, renderFrame() returns false.
+
+    // A snapshot of the settings in effect. Queued changes show up once the
+    // render thread has applied them. After QualityPreset::Auto or
+    // hardware.autoTune it holds the values that were chosen.
+    GlobeViewerConfig config() const;
+
     bool setConfig(const GlobeViewerConfig& config);
     bool setQuality(const QualitySettings& quality);
     bool setQualityPreset(QualityPreset preset);
@@ -75,7 +87,17 @@ public:
     // Arms (or, with an empty path, cancels) a screenshot-and-exit.
     bool setScreenshot(const ScreenshotSettings& screenshot);
 
+    // Camera pose: a snapshot taken at the end of the last frame, and a
+    // request applied at the start of the next one. Both work from any thread.
+    GlobeCamera::View cameraView() const;
+    void setCameraView(const GlobeCamera::View& view);
+
+    // The live camera. Render thread only.
+    GlobeCamera& camera() noexcept;
+
 private:
+    bool change(const std::function<void(GlobeViewerConfig&)>& mutate);
+
     struct Impl;
     std::unique_ptr<Impl> _impl;
 };

@@ -38,6 +38,7 @@
 #include <glm/mat3x3.hpp>
 #include <glm/mat4x4.hpp>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -184,7 +185,18 @@ struct GlobeViewer::Impl {
     GlobeCamera camera;
     std::unique_ptr<AdaptiveQualityController> adaptiveQuality;
 
-    bool initialized = false;
+    // Thread safety: the render thread (the one that calls initialize() /
+    // renderFrame()) owns bgfx, GLFW and all state below. Other threads only
+    // touch what `mutex` guards: `config` (writes), pendingConfig,
+    // pendingView and cameraSnapshot. `lifecycleMutex` keeps initialize() and
+    // shutdown() from running while a setter decides what to do.
+    std::atomic<bool> initialized{false};
+    mutable std::mutex mutex;
+    std::mutex lifecycleMutex;
+    std::optional<GlobeCamera::View> pendingView;
+    GlobeCamera::View cameraSnapshot{};
+    std::atomic<std::thread::id> renderThread{};
+    std::atomic<bool> inFrame{false};
     std::atomic<bool> quitRequested{false};
     bool homogeneousDepth = true;
     std::chrono::steady_clock::time_point lastFrameTime;
@@ -397,6 +409,7 @@ void GlobeViewer::Impl::armScreenshot() {
 // failed (the viewer is then closed).
 bool GlobeViewer::Impl::apply(GlobeViewerConfig next) {
     if (!initialized) {
+        std::lock_guard<std::mutex> lock(mutex);
         config = std::move(next);
         return true;
     }
@@ -413,7 +426,10 @@ bool GlobeViewer::Impl::apply(GlobeViewerConfig next) {
     }
 
     const GlobeViewerConfig old = config;
-    config                      = next;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        config = next;
+    }
 
     // Display.
     if (next.display != old.display) {
@@ -487,7 +503,10 @@ bool GlobeViewer::Impl::restartGraphics(GlobeViewerConfig next) {
     std::printf("Restarting graphics for the new renderer / GPU...\n");
     const GlobeCamera::View view = camera.getView();
     shutdown();
-    config = std::move(next);
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        config = std::move(next);
+    }
     if (!initialize()) {
         initialized = false;
         return false;
@@ -513,7 +532,12 @@ bool GlobeViewer::Impl::initialize() {
     bgfx::setViewMode(kBlendView, bgfx::ViewMode::DepthDescending);
 
     // Pick settings for the detected hardware (QualityPreset::Auto / autoTune).
-    resolveAuto(config);
+    {
+        GlobeViewerConfig resolved = config;
+        resolveAuto(resolved);
+        std::lock_guard<std::mutex> lock(mutex);
+        config = std::move(resolved);
+    }
     bgfxContext.reconfigure(config.quality.msaaSamples, config.quality.anisotropicFiltering);
 
     // 2. Load tile PBR shader program, sky renderer, and uniforms.
@@ -590,8 +614,13 @@ void GlobeViewer::Impl::handleHotkeys(GLFWwindow* window) {
     const bool k3   = pressed(GLFW_KEY_3);
     const bool k4   = pressed(GLFW_KEY_4);
 
-    GlobeViewerConfig next = pendingConfig ? *pendingConfig : config;
-    bool changed           = pendingConfig.has_value();
+    GlobeViewerConfig next;
+    bool changed;
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        next    = pendingConfig ? *pendingConfig : config;
+        changed = pendingConfig.has_value();
+    }
     if (fKey) {
         if (!next.display.fullscreen) {
             // Remember the windowed size; fullscreen uses the native resolution.
@@ -627,6 +656,7 @@ void GlobeViewer::Impl::handleHotkeys(GLFWwindow* window) {
         }
     }
     if (changed) {
+        std::lock_guard<std::mutex> lock(mutex);
         pendingConfig = std::move(next);
     }
 }
@@ -635,11 +665,21 @@ bool GlobeViewer::Impl::renderFrame() {
     if (gSignalQuit.load() || quitRequested.load()) {
         return false;
     }
-    if (pendingConfig) {
-        GlobeViewerConfig next = std::move(*pendingConfig);
-        pendingConfig.reset();
-        if (!apply(std::move(next))) {
+    // Settings queued by other threads (or hotkeys) are applied here, on the
+    // render thread, where bgfx and GLFW may be used.
+    {
+        std::optional<GlobeViewerConfig> queuedConfig;
+        std::optional<GlobeCamera::View> queuedView;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            queuedConfig.swap(pendingConfig);
+            queuedView.swap(pendingView);
+        }
+        if (queuedConfig && !apply(std::move(*queuedConfig))) {
             return false;
+        }
+        if (queuedView) {
+            camera.setView(*queuedView);
         }
     }
     if (glfwWindowShouldClose(bgfxContext.getWindow())) {
@@ -661,6 +701,7 @@ bool GlobeViewer::Impl::renderFrame() {
     lastFrameTime          = now;
 
     // Interactive sun controls: [ / ] for azimuth, - / = for elevation
+    std::unique_lock<std::mutex> sunLock(mutex);
     if (glfwGetKey(window, GLFW_KEY_LEFT_BRACKET) == GLFW_PRESS) {
         config.lighting.sunAzimuthDeg -= 45.0 * deltaTime;
     }
@@ -673,6 +714,7 @@ bool GlobeViewer::Impl::renderFrame() {
     if (glfwGetKey(window, GLFW_KEY_EQUAL) == GLFW_PRESS) {
         config.lighting.sunElevationDeg = std::min(89.0, config.lighting.sunElevationDeg + 30.0 * deltaTime);
     }
+    sunLock.unlock();
 
     bgfxContext.handleResizeIfNeeded();
     const uint32_t width  = bgfxContext.getWidth();
@@ -916,6 +958,11 @@ bool GlobeViewer::Impl::renderFrame() {
 
     bgfx::frame();
 
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        cameraSnapshot = camera.getView();
+    }
+
     // Frame cap (only meaningful without vsync, which already paces frames).
     if (!config.display.vsync && config.display.maxFps > 0) {
         std::this_thread::sleep_until(now + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
@@ -980,9 +1027,11 @@ GlobeViewer::GlobeViewer(GlobeViewerConfig config) : _impl(std::make_unique<Impl
 GlobeViewer::~GlobeViewer() { shutdown(); }
 
 bool GlobeViewer::initialize() {
+    std::lock_guard<std::mutex> lifecycle(_impl->lifecycleMutex);
     if (_impl->initialized) {
         return true;
     }
+    _impl->renderThread.store(std::this_thread::get_id());
     if (_impl->config.handleQuitSignals) {
         std::signal(SIGINT, onQuitSignal);
         std::signal(SIGTERM, onQuitSignal);
@@ -990,11 +1039,24 @@ bool GlobeViewer::initialize() {
     if (!_impl->initialize()) {
         return false;
     }
+    {
+        std::lock_guard<std::mutex> lock(_impl->mutex);
+        _impl->cameraSnapshot = _impl->camera.getView();
+    }
     _impl->initialized = true;
     return true;
 }
 
-bool GlobeViewer::renderFrame() { return _impl->initialized && _impl->renderFrame(); }
+bool GlobeViewer::renderFrame() {
+    if (!_impl->initialized) {
+        return false;
+    }
+    _impl->renderThread.store(std::this_thread::get_id());
+    _impl->inFrame = true;
+    const bool keepRunning = _impl->renderFrame();
+    _impl->inFrame = false;
+    return keepRunning;
+}
 
 int GlobeViewer::run() {
     if (!initialize()) {
@@ -1006,56 +1068,97 @@ int GlobeViewer::run() {
     return 0;
 }
 
-void GlobeViewer::shutdown() { _impl->shutdown(); }
+void GlobeViewer::shutdown() {
+    std::lock_guard<std::mutex> lifecycle(_impl->lifecycleMutex);
+    _impl->shutdown();
+}
 
 void GlobeViewer::requestQuit() noexcept { _impl->quitRequested.store(true); }
 
 bool GlobeViewer::isInitialized() const noexcept { return _impl->initialized; }
 
-const GlobeViewerConfig& GlobeViewer::config() const noexcept { return _impl->config; }
+GlobeViewerConfig GlobeViewer::config() const {
+    std::lock_guard<std::mutex> lock(_impl->mutex);
+    return _impl->config;
+}
 
-bool GlobeViewer::setConfig(const GlobeViewerConfig& config) { return _impl->apply(config); }
+// Shared by every setter. `mutate` edits a copy of the newest settings
+// (queued ones included, so changes from several threads compose).
+//   - Not initialized: stored directly.
+//   - On the render thread between frames: applied now.
+//   - Any other thread: queued, applied at the start of the next frame.
+bool GlobeViewer::change(const std::function<void(GlobeViewerConfig&)>& mutate) {
+    std::unique_lock<std::mutex> lifecycle(_impl->lifecycleMutex);
+    if (!_impl->initialized) {
+        std::lock_guard<std::mutex> lock(_impl->mutex);
+        mutate(_impl->config);
+        return true;
+    }
+    lifecycle.unlock();
+
+    const bool onRenderThread =
+        _impl->renderThread.load() == std::this_thread::get_id() && !_impl->inFrame.load();
+    GlobeViewerConfig next;
+    {
+        std::lock_guard<std::mutex> lock(_impl->mutex);
+        next = _impl->pendingConfig ? *_impl->pendingConfig : _impl->config;
+        mutate(next);
+        if (!onRenderThread) {
+            _impl->pendingConfig = std::move(next);
+            return true;
+        }
+        _impl->pendingConfig.reset();
+    }
+    return _impl->apply(std::move(next));
+}
+
+bool GlobeViewer::setConfig(const GlobeViewerConfig& config) {
+    return change([&](GlobeViewerConfig& c) { c = config; });
+}
 
 bool GlobeViewer::setQuality(const QualitySettings& quality) {
-    GlobeViewerConfig next = _impl->config;
-    next.quality           = quality;
-    return _impl->apply(std::move(next));
+    return change([&](GlobeViewerConfig& c) { c.quality = quality; });
 }
 
 bool GlobeViewer::setQualityPreset(QualityPreset preset) {
-    GlobeViewerConfig next = _impl->config;
-    next.applyQualityPreset(preset);
-    return _impl->apply(std::move(next));
+    return change([&](GlobeViewerConfig& c) { c.applyQualityPreset(preset); });
 }
 
 bool GlobeViewer::setHardware(const HardwareSettings& hardware) {
-    GlobeViewerConfig next = _impl->config;
-    next.hardware          = hardware;
-    return _impl->apply(std::move(next));
+    return change([&](GlobeViewerConfig& c) { c.hardware = hardware; });
 }
 
 bool GlobeViewer::setDisplay(const DisplaySettings& display) {
-    GlobeViewerConfig next = _impl->config;
-    next.display           = display;
-    return _impl->apply(std::move(next));
+    return change([&](GlobeViewerConfig& c) { c.display = display; });
 }
 
 bool GlobeViewer::setSource(const DataSourceSettings& source) {
-    GlobeViewerConfig next = _impl->config;
-    next.source            = source;
-    return _impl->apply(std::move(next));
+    return change([&](GlobeViewerConfig& c) { c.source = source; });
 }
 
 bool GlobeViewer::setLighting(const LightingSettings& lighting) {
-    GlobeViewerConfig next = _impl->config;
-    next.lighting          = lighting;
-    return _impl->apply(std::move(next));
+    return change([&](GlobeViewerConfig& c) { c.lighting = lighting; });
 }
 
 bool GlobeViewer::setScreenshot(const ScreenshotSettings& screenshot) {
-    GlobeViewerConfig next = _impl->config;
-    next.screenshot        = screenshot;
-    return _impl->apply(std::move(next));
+    return change([&](GlobeViewerConfig& c) { c.screenshot = screenshot; });
+}
+
+GlobeCamera::View GlobeViewer::cameraView() const {
+    std::lock_guard<std::mutex> lock(_impl->mutex);
+    return _impl->cameraSnapshot;
+}
+
+void GlobeViewer::setCameraView(const GlobeCamera::View& view) {
+    if (_impl->renderThread.load() == std::this_thread::get_id() && !_impl->inFrame.load() &&
+        _impl->initialized) {
+        _impl->camera.setView(view);
+        std::lock_guard<std::mutex> lock(_impl->mutex);
+        _impl->cameraSnapshot = view;
+        return;
+    }
+    std::lock_guard<std::mutex> lock(_impl->mutex);
+    _impl->pendingView = view;
 }
 
 GlobeCamera& GlobeViewer::camera() noexcept { return _impl->camera; }

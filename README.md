@@ -63,8 +63,7 @@ int main() {
 
 ### Changing settings while running
 
-Every setting can be changed on a running viewer, from the thread that calls
-`renderFrame()`:
+Every setting can be changed on a running viewer, from any thread:
 
 ```cpp
 viewer.setQualityPreset(cesium_bgfx::QualityPreset::Low);
@@ -80,9 +79,19 @@ hw.diskCache.enabled = true;
 viewer.setHardware(hw);
 ```
 
+Setters are thread-safe. bgfx and the window must stay on one thread (the
+"render thread": the one calling `initialize()` and `renderFrame()`), so a setter
+called from another thread queues the change and returns at once; the render
+thread applies it at the start of its next frame. Changes from several threads
+combine in order. On the render thread, between frames, a setter applies
+immediately and returns whether that worked. `config()` and `cameraView()`
+return snapshots, and `setCameraView()` and `requestQuit()` work from any
+thread. Only `initialize()`, `renderFrame()`, `run()`, `shutdown()` and
+`camera()` are render-thread only.
+
 `setConfig`, `setQuality`, `setQualityPreset`, `setHardware`, `setDisplay`,
 `setSource`, `setLighting` and `setScreenshot` compare the new values with the
-current ones and change only what differs. `config()` is read-only, so a change
+current ones and change only what differs. `config()` returns a copy, so a change
 never silently does nothing.
 
 | Change | What happens |
