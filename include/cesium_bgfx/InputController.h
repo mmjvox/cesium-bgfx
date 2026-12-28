@@ -43,6 +43,14 @@ public:
     void onKey(Key key, bool pressed);
     void onFocusLost();
 
+    // Touch: one call per finger event. `fingerId` identifies a finger from
+    // down to up; positions are window coordinates. Touch gestures are
+    // recognised from these (see TouchGesture); a window that also turns
+    // touches into mouse events should switch that off.
+    void onFingerDown(int64_t fingerId, double x, double y);
+    void onFingerMove(int64_t fingerId, double x, double y);
+    void onFingerUp(int64_t fingerId);
+
     // Advances the camera one frame: held keys, inertia, flights, collision.
     void update(double deltaSeconds);
 

@@ -8,6 +8,7 @@
 #include <bitset>
 #include <cmath>
 #include <optional>
+#include <vector>
 
 namespace cesium_bgfx {
 
@@ -23,6 +24,12 @@ constexpr double kZoomDragLogPerPixel = 0.005;
 constexpr double kKeyPanRate = 0.6;           // fraction of an Earth radius per second, at that distance
 constexpr double kKeyZoomRate = 1.5;          // e-folds of distance per second
 constexpr double kVelocityBlend = 0.6;        // weight of the newest frame in the drag velocity
+constexpr int kTouchButton = -2;              // gestureButton of a one-finger drag
+constexpr double kTouchSlopPixels = 10.0;
+constexpr double kTapSeconds = 0.3;
+constexpr double kDoubleTapSeconds = 0.35;
+constexpr double kDoubleTapDistance = 30.0;
+constexpr double kPi = 3.14159265358979323846;
 
 enum class Gesture { None, Spin, Zoom, Tilt, Look };
 
@@ -87,6 +94,28 @@ struct InputController::State {
     double lastClickX = 0.0;
     double lastClickY = 0.0;
     std::bitset<kControlActionCount> triggered;
+
+    // Touch.
+    struct Finger {
+        int64_t id = 0;
+        double x = 0.0;
+        double y = 0.0;
+        double startX = 0.0;
+        double startY = 0.0;
+        double downTime = 0.0;
+        bool moved = false;
+    };
+    std::vector<Finger> fingers;
+    bool multiTouchSeen = false; // a second finger went down since the first
+    bool twoFingers = false;
+    double pinchDistance = 0.0;
+    double pinchAngle = 0.0;
+    double pinchX = 0.0;
+    double pinchY = 0.0;
+    std::optional<glm::dvec3> touchPivot;
+    double lastTapTime = -1e9;
+    double lastTapX = 0.0;
+    double lastTapY = 0.0;
 
     // The drag in progress.
     Gesture gesture = Gesture::None;
@@ -193,6 +222,27 @@ struct InputController::State {
                     binding.modifiers == mods) {
                     return candidate;
                 }
+            }
+        }
+        return Gesture::None;
+    }
+
+    bool touchBound(ControlAction action, TouchGesture gesture) const {
+        if (!actionOn(action)) {
+            return false;
+        }
+        for (const InputBinding& binding : settings[action].bindings) {
+            if (binding.kind == InputBinding::Kind::Touch && binding.code == static_cast<int>(gesture)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    Gesture gestureForTouchDrag() const {
+        for (const Gesture candidate : {Gesture::Look, Gesture::Tilt, Gesture::Zoom, Gesture::Spin}) {
+            if (touchBound(actionOf(candidate), TouchGesture::Drag)) {
+                return candidate;
             }
         }
         return Gesture::None;
@@ -542,11 +592,157 @@ void InputController::onKey(Key key, bool pressed) {
 
 void InputController::onFocusLost() {
     State& s = *_s;
+    s.fingers.clear();
+    s.twoFingers = false;
+    s.multiTouchSeen = false;
     s.keys.reset();
     for (bool& down : s.mouseDown) {
         down = false;
     }
     s.endGesture(false);
+}
+
+void InputController::onFingerDown(int64_t fingerId, double x, double y) {
+    State& s = *_s;
+    s.fingers.push_back({fingerId, x, y, x, y, s.clock, false});
+    if (!s.settings.enabled) {
+        return;
+    }
+    s.x = x;
+    s.y = y;
+    s.hasCursor = true;
+
+    if (s.fingers.size() == 1) {
+        s.multiTouchSeen = false;
+        const Gesture next = s.gestureForTouchDrag();
+        if (next != Gesture::None && s.gesture == Gesture::None) {
+            s.beginGesture(next, kTouchButton);
+        }
+        return;
+    }
+
+    s.multiTouchSeen = true;
+    if (s.gesture != Gesture::None && s.gestureButton == kTouchButton) {
+        // A second finger ends the one-finger drag.
+        s.endGesture(false);
+    }
+    if (s.fingers.size() == 2 && s.gesture == Gesture::None) {
+        s.camera.cancelFlight();
+        s.clearMotion();
+        const State::Finger& a = s.fingers[0];
+        const State::Finger& b = s.fingers[1];
+        s.pinchDistance = std::hypot(b.x - a.x, b.y - a.y);
+        s.pinchAngle = std::atan2(b.y - a.y, b.x - a.x);
+        s.pinchX = (a.x + b.x) * 0.5;
+        s.pinchY = (a.y + b.y) * 0.5;
+        s.touchPivot = s.groundAt(s.pinchX, s.pinchY, s.camera.getGroundHeight());
+        s.twoFingers = true;
+    }
+}
+
+void InputController::onFingerMove(int64_t fingerId, double x, double y) {
+    State& s = *_s;
+    std::size_t index = s.fingers.size();
+    for (std::size_t i = 0; i < s.fingers.size(); ++i) {
+        if (s.fingers[i].id == fingerId) {
+            index = i;
+        }
+    }
+    if (index == s.fingers.size()) {
+        return;
+    }
+    State::Finger& finger = s.fingers[index];
+    const double dx = x - finger.x;
+    const double dy = y - finger.y;
+    finger.x = x;
+    finger.y = y;
+    if (!finger.moved && std::hypot(x - finger.startX, y - finger.startY) > kTouchSlopPixels) {
+        finger.moved = true;
+    }
+    if (!s.settings.enabled) {
+        return;
+    }
+
+    if (s.fingers.size() == 1 && s.gesture != Gesture::None && s.gestureButton == kTouchButton) {
+        s.x = x;
+        s.y = y;
+        s.dragMove(dx, dy);
+        return;
+    }
+    if (!s.twoFingers || s.fingers.size() < 2 || index > 1) {
+        return;
+    }
+
+    const State::Finger& a = s.fingers[0];
+    const State::Finger& b = s.fingers[1];
+    const double distance = std::hypot(b.x - a.x, b.y - a.y);
+    const double angle = std::atan2(b.y - a.y, b.x - a.x);
+    const double cx = (a.x + b.x) * 0.5;
+    const double cy = (a.y + b.y) * 0.5;
+    s.x = cx;
+    s.y = cy;
+
+    if (s.touchBound(ControlAction::Zoom, TouchGesture::Pinch) && distance > 1.0 && s.pinchDistance > 1.0) {
+        // Spreading the fingers brings the view closer.
+        const double factor = std::pow(s.pinchDistance / distance, s.settings.zoomSensitivity);
+        s.camera.zoom(s.settings.zoomToCursor ? s.touchPivot : std::nullopt, factor);
+    }
+    if (s.touchBound(ControlAction::Twist, TouchGesture::Twist)) {
+        // The scene turns with the fingers, so the camera turns the other way.
+        const double turn = std::remainder(angle - s.pinchAngle, 2.0 * kPi);
+        s.camera.orbit(s.touchPivot, -turn, 0.0);
+    }
+    if (s.touchBound(ControlAction::Tilt, TouchGesture::TwoFingerDrag)) {
+        const double k = kTiltRadiansPerPixel * s.settings.tiltSensitivity;
+        s.camera.orbit(s.touchPivot, 0.0, -(cy - s.pinchY) * k);
+    }
+    s.pinchDistance = distance;
+    s.pinchAngle = angle;
+    s.pinchX = cx;
+    s.pinchY = cy;
+}
+
+void InputController::onFingerUp(int64_t fingerId) {
+    State& s = *_s;
+    std::size_t index = s.fingers.size();
+    for (std::size_t i = 0; i < s.fingers.size(); ++i) {
+        if (s.fingers[i].id == fingerId) {
+            index = i;
+        }
+    }
+    if (index == s.fingers.size()) {
+        return;
+    }
+    const State::Finger lifted = s.fingers[index];
+    const bool alone = s.fingers.size() == 1 && !s.multiTouchSeen;
+    s.fingers.erase(s.fingers.begin() + static_cast<std::ptrdiff_t>(index));
+
+    if (s.gesture != Gesture::None && s.gestureButton == kTouchButton) {
+        s.endGesture(true);
+    }
+    if (s.fingers.size() < 2) {
+        s.twoFingers = false;
+        s.touchPivot.reset();
+    }
+    if (s.fingers.empty()) {
+        s.multiTouchSeen = false;
+    }
+    if (!s.settings.enabled || !alone || lifted.moved || s.clock - lifted.downTime > kTapSeconds) {
+        return;
+    }
+
+    s.x = lifted.x;
+    s.y = lifted.y;
+    s.fire(InputBinding::Kind::Touch, static_cast<int>(TouchGesture::Tap), 0);
+    if (s.clock - s.lastTapTime <= kDoubleTapSeconds &&
+        std::hypot(lifted.x - s.lastTapX, lifted.y - s.lastTapY) <= kDoubleTapDistance) {
+        s.fire(InputBinding::Kind::Touch, static_cast<int>(TouchGesture::DoubleTap), 0);
+        s.lastTapTime = -1e9;
+    } else {
+        s.lastTapTime = s.clock;
+        s.lastTapX = lifted.x;
+        s.lastTapY = lifted.y;
+    }
 }
 
 void InputController::update(double deltaSeconds) {

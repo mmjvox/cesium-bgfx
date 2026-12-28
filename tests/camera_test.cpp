@@ -457,10 +457,149 @@ void bindingTests() {
         ControlSettings controls;
         controls.unbind(ControlAction::Tilt).setEnabled(ControlAction::Look, false);
         controls.reset(ControlAction::Tilt);
-        check(controls[ControlAction::Tilt].bindings.size() == 3, "reset restores one action's bindings");
+        check(controls[ControlAction::Tilt].bindings.size() == 4, "reset restores one action's bindings");
         controls.resetAll();
         check(controls == ControlSettings(), "resetAll restores everything");
     }
+}
+
+void touchTests() {
+    // One finger spins like the left mouse button.
+    {
+        Rig rig(0.0, -89.0);
+        rig.controls.inertiaSpin = 0.0;
+        rig.apply();
+        const glm::dvec3 before = rig.camera.getPositionEcef();
+        const glm::dvec3 screenRight = rig.camera.getRightEcef();
+        rig.input.onFingerDown(1, 500.0, 400.0);
+        for (int i = 1; i <= 5; ++i) {
+            rig.input.onFingerMove(1, 500.0 + 10.0 * i, 400.0);
+            rig.frames(1);
+        }
+        rig.input.onFingerUp(1);
+        check(glm::dot(rig.camera.getPositionEcef() - before, screenRight) < -1.0, "one-finger drag spins the globe");
+    }
+    // ... and glides after release.
+    {
+        Rig rig(0.0, -60.0, 20000.0);
+        rig.input.onFingerDown(1, 500.0, 400.0);
+        for (int i = 1; i <= 8; ++i) {
+            rig.input.onFingerMove(1, 500.0 + 10.0 * i, 400.0 + 4.0 * i);
+            rig.frames(1);
+        }
+        rig.input.onFingerUp(1);
+        const glm::dvec3 released = rig.camera.getPositionEcef();
+        rig.frames(10);
+        check(moved(released, rig.camera.getPositionEcef()) > 1.0, "touch drag glides after release");
+    }
+    // Pinch: spreading zooms in, pinching zooms out; the point between the fingers stays put.
+    {
+        Rig rig(10.0, -55.0, 10000.0);
+        const auto point = rig.camera.pickEllipsoid(550.0, 400.0, kWidth, kHeight, 0.0);
+        rig.input.onFingerDown(1, 500.0, 400.0);
+        rig.input.onFingerDown(2, 600.0, 400.0);
+        rig.input.onFingerMove(2, 700.0, 400.0); // spread: 100 -> 200 px
+        check(rig.camera.getDistanceMeters() < 6000.0 && rig.camera.getDistanceMeters() > 4000.0, "spreading zooms in");
+        const auto after = rig.camera.pickEllipsoid(550.0, 400.0, kWidth, kHeight, 0.0);
+        check(point && after && moved(*point, *after) < 5.0, "pinch zooms toward the fingers");
+        rig.input.onFingerMove(2, 600.0, 400.0); // back
+        check(near(rig.camera.getDistanceMeters(), 10000.0, 5.0), "pinching back restores the distance");
+        rig.input.onFingerUp(2);
+        rig.input.onFingerUp(1);
+    }
+    // Two fingers moving together tilt; moving up raises the view.
+    {
+        Rig rig(0.0, -60.0, 10000.0);
+        const double pitch = rig.camera.getView().pitchDeg;
+        const double heading = rig.camera.getView().headingDeg;
+        rig.input.onFingerDown(1, 450.0, 400.0);
+        rig.input.onFingerDown(2, 550.0, 400.0);
+        rig.input.onFingerMove(1, 450.0, 340.0);
+        rig.input.onFingerMove(2, 550.0, 340.0);
+        check(rig.camera.getView().pitchDeg > pitch + 5.0, "two fingers up raise the pitch");
+        check(near(rig.camera.getView().headingDeg, heading, 0.1), "tilting does not turn the heading");
+        rig.input.onFingerUp(1);
+        rig.input.onFingerUp(2);
+    }
+    // Twisting turns the view; clockwise fingers turn the scene clockwise
+    // (the heading decreases).
+    {
+        Rig rig(0.0, -60.0, 10000.0);
+        const double heading = rig.camera.getView().headingDeg;
+        rig.input.onFingerDown(1, 450.0, 400.0);
+        rig.input.onFingerDown(2, 550.0, 400.0);
+        // Clockwise on screen (y down): the right finger goes down, the left one up.
+        rig.input.onFingerMove(2, 546.0, 430.0);
+        rig.input.onFingerMove(1, 454.0, 370.0);
+        check(rig.camera.getView().headingDeg < heading - 5.0, "twist turns the view");
+        rig.input.onFingerUp(1);
+        rig.input.onFingerUp(2);
+    }
+    // Taps.
+    {
+        Rig rig;
+        rig.input.onFingerDown(1, 300.0, 300.0);
+        rig.frames(3);
+        rig.input.onFingerUp(1);
+        check(rig.input.consume(ControlAction::Pick), "tap picks");
+        check(!rig.input.consume(ControlAction::FlyTo), "a single tap does not fly");
+        rig.frames(5);
+        rig.input.onFingerDown(1, 302.0, 301.0);
+        rig.input.onFingerUp(1);
+        check(rig.input.consume(ControlAction::FlyTo), "double tap flies to");
+        rig.input.consume(ControlAction::Pick); // each tap of the pair picks
+        rig.input.onFingerDown(1, 300.0, 300.0);
+        rig.input.onFingerMove(1, 360.0, 300.0);
+        rig.input.onFingerUp(1);
+        check(!rig.input.consume(ControlAction::Pick), "a drag is not a tap");
+        rig.input.onFingerDown(1, 300.0, 300.0);
+        rig.frames(30);
+        rig.input.onFingerUp(1);
+        check(!rig.input.consume(ControlAction::Pick), "a long press is not a tap");
+        rig.input.onFingerDown(1, 300.0, 300.0);
+        rig.input.onFingerDown(2, 400.0, 300.0);
+        rig.input.onFingerUp(2);
+        rig.input.onFingerUp(1);
+        check(!rig.input.consume(ControlAction::Pick), "a two-finger touch is not a tap");
+    }
+    // Bindings: disable and remap touch gestures.
+    {
+        Rig rig;
+        rig.controls.setEnabled(ControlAction::Zoom, false);
+        rig.apply();
+        rig.input.onFingerDown(1, 500.0, 400.0);
+        rig.input.onFingerDown(2, 600.0, 400.0);
+        rig.input.onFingerMove(2, 700.0, 400.0);
+        check(rig.camera.getDistanceMeters() == 10000.0, "disabled Zoom ignores pinch");
+        rig.input.onFingerUp(1);
+        rig.input.onFingerUp(2);
+
+        Rig remap;
+        remap.controls.unbind(ControlAction::Spin);
+        remap.controls.bind(ControlAction::Tilt, {InputBinding::touch(TouchGesture::Drag)});
+        remap.controls.inertiaSpin = 0.0;
+        remap.apply();
+        const glm::dvec3 before = remap.camera.getPositionEcef();
+        const double pitch = remap.camera.getView().pitchDeg;
+        remap.input.onFingerDown(1, 500.0, 400.0);
+        remap.input.onFingerMove(1, 500.0, 340.0);
+        remap.input.onFingerUp(1);
+        check(remap.camera.getView().pitchDeg > pitch + 5.0, "one-finger drag remapped to Tilt");
+        (void)before;
+
+        Rig off;
+        off.controls.enabled = false;
+        off.apply();
+        off.input.onFingerDown(1, 500.0, 400.0);
+        off.input.onFingerMove(1, 580.0, 400.0);
+        off.input.onFingerUp(1);
+        off.input.onFingerDown(1, 300.0, 300.0);
+        off.input.onFingerUp(1);
+        check(moved(off.camera.getPositionEcef(), Rig().camera.getPositionEcef()) < 1e-6 &&
+                  !off.input.consume(ControlAction::Pick),
+              "controls.enabled = false ignores touch");
+    }
+    check(toString(InputBinding::touch(TouchGesture::Pinch)) == "Pinch", "toString touch");
 }
 
 void flightTests() {
@@ -565,7 +704,7 @@ void miscTests() {
     check(std::string(actionName(ControlAction::Spin)) == "Spin", "actionName");
     check(toString(InputBinding::mouse(MouseButton::Left, Mod::Ctrl | Mod::Shift)) == "Ctrl + Shift + Left drag", "toString drag");
     check(toString(InputBinding::key(Key::F5)) == "F5" && toString(InputBinding::wheel()) == "Wheel", "toString key/wheel");
-    check(describe(ControlSettings(), ControlAction::Zoom) == "Right drag, Wheel", "describe");
+    check(describe(ControlSettings(), ControlAction::Zoom) == "Right drag, Wheel, Pinch", "describe");
     ControlSettings off;
     off.setEnabled(ControlAction::Zoom, false);
     check(describe(off, ControlAction::Zoom).empty(), "describe of a disabled action is empty");
@@ -578,6 +717,7 @@ int main() {
     zoomTests();
     tiltAndLookTests();
     bindingTests();
+    touchTests();
     flightTests();
     collisionTests();
     miscTests();

@@ -40,6 +40,16 @@ enum class Key : int {
     RightShift = 344, RightControl = 345, RightAlt = 346
 };
 
+// Touch gestures (InputBinding::touch).
+enum class TouchGesture : uint8_t {
+    Drag,          // one finger moving
+    Pinch,         // two fingers moving apart or together
+    TwoFingerDrag, // two fingers moving in the same direction
+    Twist,         // two fingers turning around each other
+    Tap,
+    DoubleTap
+};
+
 // One way to trigger an action. Modifiers must match exactly: a binding for
 // plain left drag does not fire while Ctrl is held (like CesiumJS).
 //
@@ -48,11 +58,12 @@ enum class Key : int {
 //   Key              a key held down / pressed.
 //   MouseClick       a button pressed and released without moving.
 //   MouseDoubleClick two such clicks in quick succession.
+//   Touch            a touch gesture (modifiers are ignored).
 //
 // Each action uses the kinds that make sense for it (see ControlAction); a
 // binding of another kind is ignored.
 struct InputBinding {
-    enum class Kind : uint8_t { None, Mouse, Wheel, Key, MouseClick, MouseDoubleClick };
+    enum class Kind : uint8_t { None, Mouse, Wheel, Key, MouseClick, MouseDoubleClick, Touch };
 
     Kind kind = Kind::None;
     uint8_t modifiers = Mod::None;
@@ -71,6 +82,9 @@ struct InputBinding {
     static InputBinding doubleClick(MouseButton button, uint8_t modifiers = Mod::None) noexcept {
         return {Kind::MouseDoubleClick, modifiers, static_cast<int>(button)};
     }
+    static InputBinding touch(TouchGesture gesture) noexcept {
+        return {Kind::Touch, Mod::None, static_cast<int>(gesture)};
+    }
 
     bool operator==(const InputBinding&) const = default;
 };
@@ -79,11 +93,14 @@ struct InputBinding {
 // Actions
 // ---------------------------------------------------------------------------
 enum class ControlAction : uint8_t {
-    // Camera drags (Mouse bindings; Zoom also accepts Wheel), as in CesiumJS.
-    Spin, // grab the globe and turn it under the cursor
-    Zoom, // dolly toward the point under the cursor
-    Tilt, // orbit around the point under the cursor: sideways turns, up/down tilts
-    Look, // turn the camera in place (free look)
+    // Camera drags, as in CesiumJS: Mouse bindings (Zoom also accepts Wheel)
+    // and Touch bindings.
+    Spin,  // grab the globe and turn it under the cursor / finger (touch: Drag)
+    Zoom,  // dolly toward the point under the cursor (touch: Pinch)
+    Tilt,  // orbit around the point under the cursor: sideways turns, up/down
+           // tilts (touch: TwoFingerDrag, which only tilts)
+    Look,  // turn the camera in place (free look)
+    Twist, // turn the view around the point between two fingers (touch: Twist)
 
     // Camera keys (Key bindings, held down). Not part of CesiumJS.
     MoveForward,
@@ -93,7 +110,7 @@ enum class ControlAction : uint8_t {
     ZoomIn,
     ZoomOut,
 
-    // Camera one-shots (Key / MouseClick / MouseDoubleClick bindings).
+    // Camera one-shots (Key / MouseClick / MouseDoubleClick / Tap bindings).
     ResetView, // fly back to the initial view (CesiumJS "Home")
     FlyTo,     // fly to the point under the cursor and move closer to it
     Pick,      // print the feature under the cursor
@@ -139,6 +156,10 @@ struct ActionControl {
 //   middle drag, Ctrl + left/right     tilt
 //   Shift + left drag                  look around
 //   double click                       fly to the point (extra)
+//
+// Touch, as CesiumJS: one finger spins, pinch zooms, two fingers dragging
+// together tilt, twisting two fingers turns the view; tap picks and double tap
+// flies to the point.
 //   R                                  fly home (extra)
 //
 // plus the viewer's own keys (WASD / arrows, Q E, P or click to pick, the sun,

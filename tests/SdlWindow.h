@@ -15,6 +15,8 @@ class SdlWindow final : public cesium_bgfx::Window {
 public:
     // Creates the window described by `display`. Returns null on failure.
     static std::shared_ptr<SdlWindow> create(const cesium_bgfx::DisplaySettings& display) {
+        // Touches go to the input controller as fingers, not as mouse events.
+        SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
         if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
             std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
             return nullptr;
@@ -107,10 +109,33 @@ public:
                     }
                     break;
                 case SDL_EVENT_MOUSE_MOTION:
-                    input.onCursorPos(event.motion.x, event.motion.y);
+                    if (event.motion.which != SDL_TOUCH_MOUSEID) {
+                        input.onCursorPos(event.motion.x, event.motion.y);
+                    }
                     break;
+                case SDL_EVENT_FINGER_DOWN:
+                case SDL_EVENT_FINGER_MOTION:
+                case SDL_EVENT_FINGER_UP:
+                case SDL_EVENT_FINGER_CANCELED: {
+                    // Finger positions are normalized to the window.
+                    const cesium_bgfx::WindowSize extent = size();
+                    const double fx = static_cast<double>(event.tfinger.x) * extent.width;
+                    const double fy = static_cast<double>(event.tfinger.y) * extent.height;
+                    const auto id   = static_cast<int64_t>(event.tfinger.fingerID);
+                    if (event.type == SDL_EVENT_FINGER_DOWN) {
+                        input.onFingerDown(id, fx, fy);
+                    } else if (event.type == SDL_EVENT_FINGER_MOTION) {
+                        input.onFingerMove(id, fx, fy);
+                    } else {
+                        input.onFingerUp(id);
+                    }
+                    break;
+                }
                 case SDL_EVENT_MOUSE_BUTTON_DOWN:
                 case SDL_EVENT_MOUSE_BUTTON_UP: {
+                    if (event.button.which == SDL_TOUCH_MOUSEID) {
+                        break;
+                    }
                     input.onCursorPos(event.button.x, event.button.y);
                     cesium_bgfx::MouseButton button;
                     if (event.button.button == SDL_BUTTON_LEFT) {

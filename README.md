@@ -204,21 +204,26 @@ The defaults follow CesiumJS (`ScreenSpaceCameraController`):
 
 | Input | Action |
 | --- | --- |
-| Left drag | Spin: grab the globe and turn it under the cursor |
-| Right drag, wheel | Zoom toward the point under the cursor (drag up = in) |
-| Middle drag, Ctrl + left or right drag | Tilt around the point under the cursor |
+| Left drag, one finger | Spin: grab the globe and turn it under the cursor |
+| Right drag, wheel, pinch | Zoom toward the point under the cursor (drag up = in) |
+| Middle drag, Ctrl + left or right drag, two fingers dragging together | Tilt around the point under the cursor |
+| Twist two fingers | Turn the view around the point between the fingers |
 | Shift + left drag | Look around from the camera position |
-| Double click | Fly to the point and move closer (extra) |
+| Double click, double tap | Fly to the point and move closer (extra) |
 | `R` | Fly back to the initial view (extra) |
 | `WASD` / arrows, `Q` `E` | Pan, zoom out / in (extra) |
-| Left click, `P` | Pick |
+| Left click, tap, `P` | Pick |
 | `[` `]` / `-` `=` | Sun azimuth / elevation |
 | `F` `V` `C`, `0`-`4` | Fullscreen, vsync, disk cache, quality preset |
 | `Esc` | Quit |
 
 Drags keep gliding after release (inertia), the camera cannot sink below the
 loaded surface (collision detection), and zoom, tilt and look are limited like in
-CesiumJS. Touch gestures are not supported.
+CesiumJS. Touch gestures need a window that forwards finger events
+(`InputController::onFingerDown/Move/Up`); the SDL3 window in the tests does, and
+switches off SDL's touch-to-mouse emulation. They are bindings like the others:
+`InputBinding::touch(TouchGesture::Pinch)` and so on (`Drag`, `Pinch`,
+`TwoFingerDrag`, `Twist`, `Tap`, `DoubleTap`).
 
 ### Disabling and remapping controls
 
@@ -245,12 +250,12 @@ viewer.bindAction(ControlAction::Tilt, {InputBinding::mouse(MouseButton::Middle)
 ```
 
 `controls.enabled = false` ignores the keyboard and mouse altogether. `reset()` and
-`resetAll()` restore the defaults. The actions are `Spin`, `Zoom`, `Tilt`, `Look`,
+`resetAll()` restore the defaults. The actions are `Spin`, `Zoom`, `Tilt`, `Look`, `Twist`,
 `MoveForward/Backward/Left/Right`, `ZoomIn/Out`, `ResetView`, `FlyTo`, `Pick`,
 `SunAzimuth/Elevation Decrease/Increase`, `ToggleFullscreen/Vsync/DiskCache`,
 `QualityAuto/Low/Medium/High/Ultra` and `Quit`. Drag actions take `Mouse` bindings
-(`Zoom` also `Wheel`); key actions take `Key`; one-shot actions take `Key`,
-`MouseClick` or `MouseDoubleClick`. A binding of another kind is ignored.
+(`Zoom` also `Wheel`) or `Touch`; key actions take `Key`; one-shot actions take
+`Key`, `MouseClick`, `MouseDoubleClick`, or a `Touch` tap or double tap. A binding of another kind is ignored.
 
 Feel settings: `zoomToCursor`, `invertZoomDrag`, `zoomSensitivity`,
 `tiltSensitivity`, `lookSensitivity`, `keyboardSpeed`, `inertiaSpin` and

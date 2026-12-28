@@ -10,14 +10,16 @@ std::vector<InputBinding> defaultBindings(ControlAction action) {
     using B = InputBinding;
     switch (action) {
         case ControlAction::Spin:
-            return {B::mouse(MouseButton::Left)};
+            return {B::mouse(MouseButton::Left), B::touch(TouchGesture::Drag)};
         case ControlAction::Zoom:
-            return {B::mouse(MouseButton::Right), B::wheel()};
+            return {B::mouse(MouseButton::Right), B::wheel(), B::touch(TouchGesture::Pinch)};
         case ControlAction::Tilt:
             return {B::mouse(MouseButton::Middle), B::mouse(MouseButton::Left, Mod::Ctrl),
-                    B::mouse(MouseButton::Right, Mod::Ctrl)};
+                    B::mouse(MouseButton::Right, Mod::Ctrl), B::touch(TouchGesture::TwoFingerDrag)};
         case ControlAction::Look:
             return {B::mouse(MouseButton::Left, Mod::Shift)};
+        case ControlAction::Twist:
+            return {B::touch(TouchGesture::Twist)};
         case ControlAction::MoveForward:
             return {B::key(Key::W), B::key(Key::Up)};
         case ControlAction::MoveBackward:
@@ -33,9 +35,9 @@ std::vector<InputBinding> defaultBindings(ControlAction action) {
         case ControlAction::ResetView:
             return {B::key(Key::R)};
         case ControlAction::FlyTo:
-            return {B::doubleClick(MouseButton::Left)};
+            return {B::doubleClick(MouseButton::Left), B::touch(TouchGesture::DoubleTap)};
         case ControlAction::Pick:
-            return {B::click(MouseButton::Left), B::key(Key::P)};
+            return {B::click(MouseButton::Left), B::key(Key::P), B::touch(TouchGesture::Tap)};
         case ControlAction::SunAzimuthDecrease:
             return {B::key(Key::LeftBracket)};
         case ControlAction::SunAzimuthIncrease:
@@ -168,6 +170,7 @@ const char* actionName(ControlAction action) noexcept {
         case ControlAction::Zoom: return "Zoom";
         case ControlAction::Tilt: return "Tilt";
         case ControlAction::Look: return "Look";
+        case ControlAction::Twist: return "Twist";
         case ControlAction::MoveForward: return "MoveForward";
         case ControlAction::MoveBackward: return "MoveBackward";
         case ControlAction::MoveLeft: return "MoveLeft";
@@ -213,6 +216,16 @@ std::string toString(const InputBinding& binding) {
         case InputBinding::Kind::Key: return text + keyName(binding.code);
         case InputBinding::Kind::MouseClick: return text + buttonName(binding.code) + " click";
         case InputBinding::Kind::MouseDoubleClick: return text + buttonName(binding.code) + " double-click";
+        case InputBinding::Kind::Touch:
+            switch (static_cast<TouchGesture>(binding.code)) {
+                case TouchGesture::Drag: return "Touch drag";
+                case TouchGesture::Pinch: return "Pinch";
+                case TouchGesture::TwoFingerDrag: return "Two-finger drag";
+                case TouchGesture::Twist: return "Twist";
+                case TouchGesture::Tap: return "Tap";
+                case TouchGesture::DoubleTap: return "Double tap";
+            }
+            return "Touch";
     }
     return text;
 }
