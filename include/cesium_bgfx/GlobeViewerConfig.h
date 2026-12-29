@@ -163,6 +163,11 @@ struct LightingSettings {
     float sunIntensity = 3.2f;
     float ambientStrength = 0.45f;
     float fogDensity = 1.0e-5f;
+    // Take the Sun's position from the simulation clock (solar ephemeris)
+    // instead of the azimuth / elevation above: sky and tile lighting then
+    // follow the time of day and the season of GlobeViewer's clock. The
+    // azimuth / elevation controls are ignored while this is on.
+    bool sunFromClock = false;
 };
 
 struct CameraSettings {

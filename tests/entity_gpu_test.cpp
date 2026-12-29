@@ -6,6 +6,7 @@
 #include <cesium_bgfx/BgfxContext.h>
 #include <cesium_bgfx/BgfxPrepareRendererResources.h>
 #include <cesium_bgfx/EntityManager.h>
+#include <cesium_bgfx/SampledPositionProperty.h>
 #include <cesium_bgfx/ThreadPoolTaskProcessor.h>
 #include <cesium_bgfx/VectorMath.h>
 #include <cesium_bgfx/Window.h>
@@ -104,6 +105,12 @@ void frame(EntityRenderer& r, const EntityManager& m, const EntityRenderer::Heig
     bgfx::frame();
 }
 
+void frameAt(EntityRenderer& r, const EntityManager& m, const EntityRenderer::HeightSampler& sampler, uint64_t ground,
+             const GlobeCamera& camera, const JulianDate& time) {
+    r.setTime(time, 0.0);
+    frame(r, m, sampler, ground, camera);
+}
+
 double maxHeightOf(const EntityPickShape& shape) {
     double h = -1e9;
     for (const glm::dvec3& p : shape.points) {
@@ -155,8 +162,8 @@ int main(int argc, char** argv) {
             frame(renderer, manager, nullptr, 0, camera);
             return counts();
         }();
-        check(idle.programs == baseline.programs + 1 && idle.uniforms > baseline.uniforms && idle.textures == baseline.textures + 1,
-              "renderer owns a program, uniforms and the font atlas: " + describe(idle));
+        check(idle.programs == baseline.programs + 2 && idle.uniforms > baseline.uniforms && idle.textures == baseline.textures + 1,
+              "renderer owns its programs (vector, particle), uniforms and the font atlas: " + describe(idle));
 
         // ---- Every kind of entity ----------------------------------------------------
         Entity line = base("line", 10.0, 20.0);
@@ -290,6 +297,86 @@ int main(int argc, char** argv) {
         check(counts() == idle, "...and nothing is left behind after editing and clearing");
         (void)populated;
         (void)afterEdit;
+
+        // ---- Time-dynamic entities: position, orientation, availability, path, particles ----
+        {
+            const JulianDate t0 = *JulianDate::parseIso8601("2024-01-01T00:00:00Z");
+            auto track = std::make_shared<SampledPositionProperty>();
+            track->addSampleCartographic(t0, {10.0, 20.0, 1000.0});
+            track->addSampleCartographic(t0.addSeconds(100.0), {10.1, 20.0, 1000.0}); // ~10.5 km due east
+            track->setExtrapolation(ExtrapolationType::None, ExtrapolationType::None);
+
+            Entity plane = base("plane", 10.0, 20.0);
+            plane.positionProperty = track;
+            ModelGraphics planeModel;
+            planeModel.uri = glbPath;
+            plane.model    = planeModel;
+            plane.orientation = OrientationGraphics{};
+            PathGraphics path;
+            path.trailTimeSeconds  = 60.0;
+            path.leadTimeSeconds   = 30.0;
+            path.resolutionSeconds = 10.0;
+            path.fadeTrail         = true;
+            plane.path = path;
+            ParticleSystemGraphics smoke;
+            smoke.emissionRate = 50.0;
+            smoke.lifetimeMaxSeconds = 3.0;
+            plane.particleSystem = smoke;
+            plane.billboard      = BillboardGraphics{};
+            plane.availabilityIntervals.addIso("2024-01-01T00:00:10Z/2024-01-01T00:01:30Z");
+            manager.addEntity(plane);
+            const Counts beforePlane = counts();
+            (void)beforePlane;
+
+            frameAt(renderer, manager, nullptr, 0, camera, t0); // not available yet
+            frameAt(renderer, manager, nullptr, 0, camera, t0);
+            const EntityPickShape* sphere = shapeOf(renderer, "plane", EntityPickShape::Kind::Sphere);
+            check(sphere && !sphere->active, "an entity before its availability has inactive pick shapes");
+            check(renderer.modelsToDraw().empty() && renderer.stats().paths == 0 && renderer.stats().particleSystems == 0,
+                  "...and draws no model, path or particles");
+
+            frameAt(renderer, manager, nullptr, 0, camera, t0.addSeconds(50.0));
+            sphere = shapeOf(renderer, "plane", EntityPickShape::Kind::Sphere);
+            const glm::dvec3 expected50 = *track->evaluateEcef(t0.addSeconds(50.0));
+            check(sphere && sphere->active && glm::length(sphere->points[0] - expected50) < 1e-6,
+                  "a time-dynamic model follows its sampled position");
+            check(renderer.modelsToDraw().size() == 1 && renderer.stats().paths == 1 && renderer.stats().particleSystems == 1,
+                  "model, path and particle system are drawn while available");
+            const uint32_t drawsAt50 = renderer.stats().drawCalls;
+            const EntityPickShape* point = shapeOf(renderer, "plane", EntityPickShape::Kind::Point);
+            check(point && glm::length(point->points[0] - expected50) < 1e-6, "its billboard anchor follows too");
+
+            frameAt(renderer, manager, nullptr, 0, camera, t0.addSeconds(80.0));
+            sphere = shapeOf(renderer, "plane", EntityPickShape::Kind::Sphere);
+            const glm::dvec3 expected80 = *track->evaluateEcef(t0.addSeconds(80.0));
+            check(sphere && glm::length(sphere->points[0] - expected80) < 1e-6 && glm::length(expected80 - expected50) > 3000.0,
+                  "...and moves as time advances");
+            check(renderer.modelCount() == 1, "moving a model does not reload it");
+            check(renderer.stats().drawCalls >= drawsAt50 - 2, "draw count is stable while moving (paths and particles redrawn)");
+
+            // The model's own matrix moved with it, and revisiting the same time
+            // after hundreds of frames gives the same matrix (no drift).
+            const glm::dmat4 matrixAt80 = renderer.modelsToDraw()[0]->primitives[0].modelToEcef;
+            check(glm::length(glm::dvec3(matrixAt80[3]) - expected80) < 10.0, "model matrix is placed at the entity");
+            for (int i = 0; i < 400; ++i) {
+                frameAt(renderer, manager, nullptr, 0, camera, t0.addSeconds(20.0 + 0.15 * i));
+            }
+            frameAt(renderer, manager, nullptr, 0, camera, t0.addSeconds(80.0));
+            const glm::dmat4 matrixAgain = renderer.modelsToDraw()[0]->primitives[0].modelToEcef;
+            double drift = 0.0;
+            for (int c = 0; c < 4; ++c) {
+                drift = std::max(drift, glm::length(matrixAgain[c] - matrixAt80[c]));
+            }
+            check(drift < 1e-6, "model matrix shows no drift after many frames: " + std::to_string(drift));
+
+            frameAt(renderer, manager, nullptr, 0, camera, t0.addSeconds(95.0)); // after availability
+            sphere = shapeOf(renderer, "plane", EntityPickShape::Kind::Sphere);
+            check(sphere && !sphere->active && renderer.modelsToDraw().empty(), "after its availability the entity is gone again");
+
+            manager.removeEntity("plane");
+            frameAt(renderer, manager, nullptr, 0, camera, t0.addSeconds(50.0));
+            check(counts() == idle, "removing a time-dynamic entity leaves no GPU objects: " + describe(counts()));
+        }
 
         // ---- Shutdown with live entities ---------------------------------------------
         manager.addEntities({line, area, marker, pin2, ship});

@@ -1,10 +1,15 @@
 #include "LoaderUtil.h"
 
+#include <cesium_bgfx/SampledPositionProperty.h>
+#include <cesium_bgfx/VectorMath.h>
+
 #include <CesiumGeospatial/Ellipsoid.h>
 
 #include <rapidjson/document.h>
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <map>
 #include <unordered_map>
 
@@ -273,12 +278,353 @@ bool positionsOf(const Value& obj, std::vector<LonLatHeight>& out, std::vector<d
     return read("cartographicDegrees", 0) || read("cartographicRadians", 1) || read("cartesian", 2);
 }
 
+// ---- time-dynamic values ----------------------------------------------------
+
+std::optional<JulianDate> timeOf(const Value* v) {
+    v = firstInterval(v);
+    if (v && v->IsString()) {
+        return JulianDate::parseIso8601(v->GetString());
+    }
+    return std::nullopt;
+}
+
+ExtrapolationType extrapolationOf(const Value* v, ExtrapolationType fallback) {
+    const std::string s = stringOf(v);
+    if (s == "NONE") {
+        return ExtrapolationType::None;
+    }
+    if (s == "HOLD") {
+        return ExtrapolationType::Hold;
+    }
+    if (s == "EXTRAPOLATE") {
+        return ExtrapolationType::Extrapolate;
+    }
+    return fallback;
+}
+
+// A position sample as read from a CZML array.
+struct TimedPosition {
+    JulianDate time;
+    double seconds = 0.0; // after the epoch
+    LonLatHeight llh;
+    glm::dvec3 ecef{0.0};
+    std::optional<glm::dvec3> velocity;
+};
+
+constexpr double kDegToRadC = 3.14159265358979323846 / 180.0;
+
+// Reads the time-tagged position arrays of one CZML position object. Returns
+// false if the object holds untagged (constant) data or nothing usable.
+bool readTimedPositions(const Value& obj, const JulianDate& fallbackEpoch, std::vector<TimedPosition>& out,
+                        std::string& epochText, std::vector<std::string>& warnings) {
+    const char* keys[] = {"cartographicDegrees", "cartographicRadians", "cartesian", "cartesianVelocity"};
+    const Value* arr = nullptr;
+    int kind         = -1;
+    for (int k = 0; k < 4; ++k) {
+        if (const Value* a = member(obj, keys[k]); a && a->IsArray()) {
+            arr  = a;
+            kind = k;
+            break;
+        }
+    }
+    if (!arr || arr->Empty()) {
+        return false;
+    }
+    const Value* epochValue = member(obj, "epoch");
+    const std::optional<JulianDate> epoch = timeOf(epochValue);
+    const bool isoTimes = (*arr)[0].IsString();
+    if (!epoch && !isoTimes) {
+        return false; // constant position(s)
+    }
+    const size_t stride = kind == 3 ? 7 : 4;
+    const size_t count  = arr->Size() / stride;
+    if (count == 0 || arr->Size() % stride != 0) {
+        warnings.push_back("CZML: position array length is not a multiple of " + std::to_string(stride) + "; trailing values ignored.");
+    }
+    if (member(obj, "referenceFrame") && stringOf(member(obj, "referenceFrame")) == "INERTIAL") {
+        warnings.push_back("CZML: INERTIAL position reference frame is not supported; treated as FIXED.");
+    }
+    const JulianDate base = epoch.value_or(fallbackEpoch);
+    if (epochText.empty()) {
+        epochText = epoch ? stringOf(epochValue) : std::string();
+    }
+    for (size_t i = 0; i < count; ++i) {
+        const size_t o = i * stride;
+        double values[6] = {0, 0, 0, 0, 0, 0};
+        bool good        = true;
+        for (size_t j = 1; j < stride; ++j) {
+            const Value& n = (*arr)[static_cast<rapidjson::SizeType>(o + j)];
+            good &= n.IsNumber();
+            values[j - 1] = n.IsNumber() ? n.GetDouble() : 0.0;
+        }
+        const Value& t = (*arr)[static_cast<rapidjson::SizeType>(o)];
+        TimedPosition p;
+        if (t.IsString()) {
+            const auto time = JulianDate::parseIso8601(t.GetString());
+            if (!time) {
+                good = false;
+            } else {
+                p.time = *time;
+            }
+        } else if (t.IsNumber()) {
+            p.time = base.addSeconds(t.GetDouble());
+        } else {
+            good = false;
+        }
+        if (!good) {
+            warnings.push_back("CZML: skipped an invalid position sample.");
+            continue;
+        }
+        if (kind == 0) {
+            p.llh  = {values[0], values[1], values[2]};
+            p.ecef = vectormath::toEcef(p.llh);
+        } else if (kind == 1) {
+            p.llh  = {values[0] / kDegToRadC, values[1] / kDegToRadC, values[2]};
+            p.ecef = vectormath::toEcef(p.llh);
+        } else {
+            p.ecef = glm::dvec3(values[0], values[1], values[2]);
+            p.llh  = fromCartesian(values[0], values[1], values[2]);
+            if (kind == 3) {
+                p.velocity = glm::dvec3(values[3], values[4], values[5]);
+            }
+        }
+        out.push_back(p);
+    }
+    return !out.empty();
+}
+
 struct Loader {
     Loader(const VectorStyleDefaults& d, VectorLoadResult& r) : defaults(d), result(r) {}
     const VectorStyleDefaults& defaults;
     VectorLoadResult& result;
     IdGenerator ids{"czml-"};
     std::unordered_map<std::string, size_t> index;
+    // Sampled positions per entity are accumulated here and finished at the end.
+    struct Sampled {
+        std::vector<TimedPosition> samples;
+        InterpolationAlgorithm algorithm = InterpolationAlgorithm::Linear;
+        int degree                      = 1;
+        ExtrapolationType before = ExtrapolationType::None, after = ExtrapolationType::None;
+        double beforeDuration = std::numeric_limits<double>::infinity();
+        double afterDuration  = std::numeric_limits<double>::infinity();
+    };
+    std::unordered_map<std::string, Sampled> sampled;
+
+    JulianDate defaultEpoch() const { return result.clock ? result.clock->startTime : JulianDate(); }
+
+    void applyClock(const Value& clock) {
+        ClockSettings c;
+        bool any = false;
+        if (const Value* i = firstInterval(member(clock, "interval")); i && i->IsString()) {
+            if (const auto interval = TimeInterval::parse(i->GetString())) {
+                c.startTime = interval->start;
+                c.stopTime  = interval->stop;
+                any         = true;
+            }
+        }
+        c.currentTime = timeOf(member(clock, "currentTime")).value_or(c.startTime);
+        c.multiplier  = numberOf(member(clock, "multiplier"), 1.0);
+        const std::string range = stringOf(member(clock, "range"));
+        c.range = range == "CLAMPED" ? ClockRange::Clamped : range == "LOOP_STOP" ? ClockRange::LoopStop : ClockRange::Unbounded;
+        if (c.range != ClockRange::Unbounded && !any) {
+            c.range = ClockRange::Unbounded; // no interval to bound by
+        }
+        c.shouldAnimate = true;
+        if (any || member(clock, "currentTime")) {
+            result.clock = c;
+        }
+    }
+
+    void applyAvailability(Entity& e, const Value& availability) {
+        const auto add = [&](const Value& v) {
+            if (v.IsString() && e.availabilityIntervals.addIso(v.GetString())) {
+                if (e.availability.empty()) {
+                    e.availability = v.GetString();
+                }
+            } else {
+                result.warnings.push_back("CZML: invalid availability interval ignored.");
+            }
+        };
+        if (availability.IsArray()) {
+            for (const Value& v : availability.GetArray()) {
+                add(v);
+            }
+        } else {
+            add(availability);
+        }
+    }
+
+    void applyTimedPosition(Entity& e, const Value& posValue) {
+        Sampled& s = sampled[e.id];
+        std::vector<const Value*> objects;
+        if (posValue.IsArray()) {
+            for (const Value& v : posValue.GetArray()) {
+                objects.push_back(&v);
+            }
+        } else {
+            objects.push_back(&posValue);
+        }
+        for (const Value* obj : objects) {
+            if (!obj->IsObject()) {
+                continue;
+            }
+            std::string epochText;
+            if (!readTimedPositions(*obj, defaultEpoch(), s.samples, epochText, result.warnings)) {
+                // Constant position.
+                std::vector<LonLatHeight> values;
+                if (positionsOf(*obj, values) && !values.empty()) {
+                    e.position.value = values.front();
+                }
+                continue;
+            }
+            if (e.position.epoch.empty()) {
+                e.position.epoch = epochText;
+            }
+            const std::string algo = stringOf(member(*obj, "interpolationAlgorithm"));
+            s.algorithm = algo == "LAGRANGE" ? InterpolationAlgorithm::Lagrange
+                          : algo == "HERMITE" ? InterpolationAlgorithm::Hermite
+                                              : InterpolationAlgorithm::Linear;
+            e.position.interpolationAlgorithm = algo.empty() ? "LINEAR" : algo;
+            s.degree = static_cast<int>(numberOf(member(*obj, "interpolationDegree"), 1.0));
+            e.position.interpolationDegree = s.degree;
+            s.before = extrapolationOf(member(*obj, "backwardExtrapolationType"), s.before);
+            s.after  = extrapolationOf(member(*obj, "forwardExtrapolationType"), s.after);
+            s.beforeDuration = numberOf(member(*obj, "backwardExtrapolationDuration"), s.beforeDuration);
+            s.afterDuration  = numberOf(member(*obj, "forwardExtrapolationDuration"), s.afterDuration);
+        }
+    }
+
+    // Builds Entity::positionProperty / position.samples from what was read.
+    void finishPositions() {
+        for (auto& [id, s] : sampled) {
+            if (s.samples.empty()) {
+                continue;
+            }
+            Entity& e = result.entities[index.at(id)];
+            std::stable_sort(s.samples.begin(), s.samples.end(),
+                             [](const TimedPosition& a, const TimedPosition& b) { return a.time < b.time; });
+            auto property = std::make_shared<SampledPositionProperty>(PositionSpace::Ecef);
+            for (const TimedPosition& p : s.samples) {
+                if (p.velocity) {
+                    property->addSampleEcef(p.time, p.ecef, *p.velocity);
+                } else {
+                    property->addSampleEcef(p.time, p.ecef);
+                }
+            }
+            property->setInterpolation(s.algorithm, s.degree);
+            property->setExtrapolation(s.before, s.after);
+            property->setExtrapolationDuration(s.beforeDuration, s.afterDuration);
+            property->setAvailability(e.availabilityIntervals);
+            e.positionProperty = std::move(property);
+
+            e.position.value = s.samples.front().llh;
+            const JulianDate base = s.samples.front().time;
+            e.position.samples.clear();
+            for (const TimedPosition& p : s.samples) {
+                e.position.samples.push_back({p.time.secondsDifference(base), p.llh});
+            }
+            if (e.position.epoch.empty()) {
+                e.position.epoch = base.toIso8601(3);
+            }
+            if (e.position.interpolationAlgorithm.empty()) {
+                e.position.interpolationAlgorithm = "LINEAR";
+            }
+        }
+    }
+
+    void applyOrientation(Entity& e, const Value& orientation) {
+        const Value* o = firstInterval(&orientation);
+        if (!o || !o->IsObject()) {
+            return;
+        }
+        if (const Value* ref = member(*o, "velocityReference")) {
+            std::string target = stringOf(ref);
+            if (!target.empty() && target[0] == '#') {
+                target.erase(0, 1);
+            }
+            const std::string id = target.substr(0, target.find('/'));
+            if (!id.empty() && id != e.id) {
+                result.warnings.push_back("CZML: velocityReference to another entity ('" + id + "') uses this entity's own path.");
+            }
+            OrientationGraphics g;
+            g.source      = OrientationGraphics::Source::VelocityReference;
+            e.orientation = std::move(g);
+            return;
+        }
+        const Value* q = member(*o, "unitQuaternion");
+        if (!q || !q->IsArray() || q->Empty()) {
+            return;
+        }
+        auto property = std::make_shared<SampledQuaternionProperty>();
+        const std::optional<JulianDate> epoch = timeOf(member(*o, "epoch"));
+        const bool tagged = epoch.has_value() || (*q)[0].IsString();
+        const size_t stride = tagged ? 5 : 4;
+        for (size_t i = 0; i + stride <= q->Size(); i += stride) {
+            JulianDate time = defaultEpoch();
+            size_t first    = i;
+            if (tagged) {
+                const Value& t = (*q)[static_cast<rapidjson::SizeType>(i)];
+                if (t.IsString()) {
+                    const auto parsed = JulianDate::parseIso8601(t.GetString());
+                    if (!parsed) {
+                        continue;
+                    }
+                    time = *parsed;
+                } else if (t.IsNumber()) {
+                    time = epoch.value_or(defaultEpoch()).addSeconds(t.GetDouble());
+                } else {
+                    continue;
+                }
+                ++first;
+            }
+            double c[4];
+            bool good = true;
+            for (size_t j = 0; j < 4; ++j) {
+                const Value& n = (*q)[static_cast<rapidjson::SizeType>(first + j)];
+                good &= n.IsNumber();
+                c[j] = n.IsNumber() ? n.GetDouble() : 0.0;
+            }
+            if (!good || (c[0] == 0 && c[1] == 0 && c[2] == 0 && c[3] == 0)) {
+                continue;
+            }
+            property->addSample(time, glm::dquat(c[3], c[0], c[1], c[2])); // CZML is x, y, z, w
+        }
+        if (property->size() > 0) {
+            OrientationGraphics g;
+            g.source      = OrientationGraphics::Source::Sampled;
+            g.sampled     = std::move(property);
+            e.orientation = std::move(g);
+        }
+    }
+
+    void applyPath(Entity& e, const Value& packet) {
+        const Value* v = firstInterval(&packet);
+        if (!v || !v->IsObject()) {
+            return;
+        }
+        if (!boolOf(member(*v, "show"), true)) {
+            e.path.reset();
+            return;
+        }
+        PathGraphics path = e.path.value_or(PathGraphics{});
+        if (member(*v, "leadTime")) {
+            path.leadTimeSeconds = numberOf(member(*v, "leadTime"), 0.0);
+        }
+        if (member(*v, "trailTime")) {
+            path.trailTimeSeconds = numberOf(member(*v, "trailTime"), 0.0);
+        }
+        path.resolutionSeconds = std::max(0.01, numberOf(member(*v, "resolution"), path.resolutionSeconds));
+        path.widthPixels       = static_cast<float>(numberOf(member(*v, "width"), path.widthPixels));
+        const Material m       = materialOf(member(*v, "material"));
+        if (m.found) {
+            path.color = m.color;
+        }
+        if (m.lineStyle == LineStyle::Glow) {
+            path.style     = LineStyle::Glow;
+            path.glowPower = m.glowPower * 4.0f;
+        }
+        e.path = path;
+    }
 
     void applyPacket(Entity& e, const Value& packet) {
         if (const Value* n = member(packet, "name"); n && n->IsString()) {
@@ -291,7 +637,7 @@ struct Loader {
             e.parent = p->GetString();
         }
         if (const Value* a = member(packet, "availability")) {
-            e.availability = a->IsString() ? a->GetString() : std::string();
+            applyAvailability(e, *a);
         }
         if (const Value* s = member(packet, "show")) {
             e.show = boolOf(s, true);
@@ -320,22 +666,14 @@ struct Loader {
             }
         }
 
-        if (const Value* pos = firstInterval(member(packet, "position")); pos && pos->IsObject()) {
-            std::vector<LonLatHeight> values;
-            std::vector<double> times;
-            if (positionsOf(*pos, values, &times) && !values.empty()) {
-                e.position.value = values.front();
-                if (!times.empty() && times.size() == values.size()) {
-                    e.position.samples.clear();
-                    for (size_t i = 0; i < values.size(); ++i) {
-                        e.position.samples.push_back({times[i], values[i]});
-                    }
-                    e.position.epoch = stringOf(member(*pos, "epoch"));
-                    const std::string algo = stringOf(member(*pos, "interpolationAlgorithm"));
-                    e.position.interpolationAlgorithm = algo.empty() ? "LINEAR" : algo;
-                    e.position.interpolationDegree = static_cast<int>(numberOf(member(*pos, "interpolationDegree"), 1.0));
-                }
-            }
+        if (const Value* pos = member(packet, "position")) {
+            applyTimedPosition(e, *pos);
+        }
+        if (const Value* o = member(packet, "orientation")) {
+            applyOrientation(e, *o);
+        }
+        if (const Value* p = member(packet, "path")) {
+            applyPath(e, *p);
         }
 
         if (const Value* v = firstInterval(member(packet, "polyline")); v && v->IsObject() && boolOf(member(*v, "show"), true)) {
@@ -447,9 +785,6 @@ struct Loader {
                 e.model = std::move(m);
             }
         }
-        if (member(packet, "orientation")) {
-            result.warnings.push_back("CZML: 'orientation' is not supported yet; models use heading/pitch/roll 0.");
-        }
     }
 };
 
@@ -476,7 +811,10 @@ VectorLoadResult loadCzml(std::string_view text, const VectorStyleDefaults& defa
         const Value* idValue = member(packet, "id");
         const std::string id = idValue && idValue->IsString() ? idValue->GetString() : loader.ids.next();
         if (id == "document") {
-            continue; // clock and version: handled by the time-dynamic layer later
+            if (const Value* clock = member(packet, "clock"); clock && clock->IsObject()) {
+                loader.applyClock(*clock);
+            }
+            continue;
         }
         // Later packets with the same id update the entity.
         auto found = loader.index.find(id);
@@ -488,7 +826,7 @@ VectorLoadResult loadCzml(std::string_view text, const VectorStyleDefaults& defa
         }
         loader.applyPacket(result.entities[found->second], packet);
     }
-    // Drop entities that carry nothing drawable and nothing else (empty updates).
+    loader.finishPositions();
     return result;
 }
 

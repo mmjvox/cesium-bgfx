@@ -1,8 +1,10 @@
 #pragma once
 
+#include <cesium_bgfx/Clock.h>
 #include <cesium_bgfx/Entity.h>
 #include <cesium_bgfx/Export.h>
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -24,6 +26,9 @@ struct VectorStyleDefaults {
 
 struct VectorLoadResult {
     std::vector<Entity> entities;
+    // CZML only: the clock of the "document" packet (interval, current time,
+    // multiplier, range), if it has one.
+    std::optional<ClockSettings> clock;
     std::vector<std::string> errors;
     std::vector<std::string> warnings;
 
@@ -44,9 +49,15 @@ CESIUM_BGFX_API VectorLoadResult loadGeoJson(std::string_view text, const Vector
 CESIUM_BGFX_API VectorLoadResult loadKml(std::string_view text, const VectorStyleDefaults& defaults = {});
 
 // CZML core subset: packets with id, name, description, parent, availability,
-// position (cartographicDegrees / cartesian, constant or sampled), polyline,
-// polygon, billboard, label and model. Sampled positions are kept in
-// `Entity::position.samples`; the entity is placed at the first sample.
+// position (cartographicDegrees / cartographicRadians / cartesian /
+// cartesianVelocity, constant or time-tagged by "epoch" or ISO 8601 strings,
+// with LINEAR / LAGRANGE / HERMITE interpolation and forward / backward
+// extrapolation), orientation (unitQuaternion, velocityReference), path,
+// polyline, polygon, billboard, label and model; and the "document" packet's
+// clock (VectorLoadResult::clock). A sampled position becomes
+// `Entity::positionProperty` (evaluated against the clock by the viewer) and is
+// also kept in `Entity::position.samples`; `Entity::position.value` is the
+// first sample.
 CESIUM_BGFX_API VectorLoadResult loadCzml(std::string_view text, const VectorStyleDefaults& defaults = {});
 
 // Guesses the format from a file name, else from the text.

@@ -14,7 +14,7 @@ $output v_color0, v_texcoord0, v_vecExtra
 
 uniform vec4 u_vecParams0; // x kind, y view-ray bias (m), z/w viewport size (px)
 uniform vec4 u_vecParams1; // x line width px | sprite scale, y dash px, z glow, w near plane (m)
-uniform vec4 u_vecParams2; // x focal length (px), y text outline (sdf units), z snap to pixel
+uniform vec4 u_vecParams2; // x focal length (px), y text outline (sdf units), z snap to pixel, w tight line caps
 uniform vec4 u_vecTint;
 
 void main()
@@ -68,12 +68,20 @@ void main()
             float glow  = u_vecParams1.z;
             float ext   = halfW * (1.0 + glow) + 1.0; // reach of the quad, incl. antialiasing
 
-            vec2 offsetPx = nrm * (a_texcoord0.x * ext) - dir * ext;
+            // Caps reach as far as the glow, unless the line is a chain of many short
+            // segments (a time-dynamic path): there overlapping caps would blend twice.
+            float cap = u_vecParams2.w > 0.5 ? 1.5 : ext;
+            vec2 offsetPx = nrm * (a_texcoord0.x * ext) - dir * cap;
             outPos = c0;
             outPos.xy += offsetPx / halfView * c0.w;
 
             float pxPerMeter = u_vecParams2.x / max(-vp.z, 1e-3);
-            texcoord = vec2(a_texcoord0.x * ext, a_texcoord0.y * pxPerMeter);
+            // Both ends of a segment must agree on which side of the line is "+":
+            // each end turns its own screen direction by 90 degrees, so the end at
+            // the other side of the segment sees the opposite normal. Pick the
+            // sign from the direction, which the two ends see mirrored.
+            float canonical = (dir.x > 1e-6 || (dir.x > -1e-6 && dir.y >= 0.0)) ? 1.0 : -1.0;
+            texcoord = vec2(a_texcoord0.x * ext * canonical, a_texcoord0.y * pxPerMeter);
             extra    = vec4(ext, halfW, u_vecParams1.y, glow);
         }
     }

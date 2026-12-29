@@ -111,6 +111,7 @@ function(compile_bgfx_shader_profile PROFILE_NAME PLATFORM PROFILE_VS PROFILE_FS
     compile_bgfx_shader_pair(${PROFILE_NAME} ${PLATFORM} ${PROFILE_VS} ${PROFILE_FS} "tile")
     compile_bgfx_shader_pair(${PROFILE_NAME} ${PLATFORM} ${PROFILE_VS} ${PROFILE_FS} "sky")
     compile_bgfx_shader_pair(${PROFILE_NAME} ${PLATFORM} ${PROFILE_VS} ${PROFILE_FS} "vector")
+    compile_bgfx_shader_pair(${PROFILE_NAME} ${PLATFORM} ${PROFILE_VS} ${PROFILE_FS} "particle")
     set(ALL_SHADER_OUTPUTS ${ALL_SHADER_OUTPUTS} PARENT_SCOPE)
 endfunction()
 
@@ -157,6 +158,10 @@ set(CESIUM_BGFX_SOURCES
     src/GeoJsonLoader.cpp
     src/KmlLoader.cpp
     src/CzmlLoader.cpp
+    src/JulianDate.cpp
+    src/Clock.cpp
+    src/SolarEphemeris.cpp
+    src/SampledPositionProperty.cpp
 )
 
 set(CESIUM_BGFX_PUBLIC_LIBS
@@ -312,6 +317,15 @@ if(CESIUM_BGFX_BUILD_TESTS)
         target_compile_options(entity-gpu-test PRIVATE -Wall -Wextra)
     endif()
     add_test(NAME entity_gpu COMMAND entity-gpu-test ${CMAKE_CURRENT_BINARY_DIR})
+
+    # Time-dynamic simulation: JulianDate, Clock, interpolation, CZML clock /
+    # availability / orientation / path, viewer clock API, tracked camera (no GPU).
+    add_executable(time-dynamic-test tests/time_dynamic_test.cpp)
+    target_link_libraries(time-dynamic-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(time-dynamic-test PRIVATE -Wall -Wextra)
+    endif()
+    add_test(NAME time_dynamic COMMAND time-dynamic-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data)
 
     add_executable(auto-quality-test tests/auto_quality_test.cpp)
     target_link_libraries(auto-quality-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})

@@ -14,6 +14,9 @@
 #include <CesiumUtility/CreditSystem.h>
 #include <bgfx/bgfx.h>
 #include <cesium_bgfx/AdaptiveQuality.h>
+#include <cesium_bgfx/Clock.h>
+#include <cesium_bgfx/SampledPositionProperty.h>
+#include <cesium_bgfx/SolarEphemeris.h>
 #include <cesium_bgfx/BgfxContext.h>
 #include <cesium_bgfx/BgfxPrepareRendererResources.h>
 #include <cesium_bgfx/EntityPicker.h>
@@ -174,6 +177,18 @@ struct GlobeViewer::Impl {
     SkyRenderer skyRenderer;
     EntityManager entityManager;
     EntityRenderer entityRenderer;
+    // The simulation clock (thread-safe by itself) and what follows from it.
+    Clock clock;
+    std::chrono::steady_clock::time_point wallStart = std::chrono::steady_clock::now();
+    // Entity the camera follows. `trackedShared` is the requested id (guarded
+    // by `mutex`); the rest is render-thread state.
+    std::string trackedShared;
+    bool trackedChanged = false; // guarded by `mutex`
+    std::string trackedEntity;
+    bool trackNeedsBegin = false;
+    std::optional<glm::dvec3> trackedPosition(const std::string& id, const JulianDate& time);
+    void handleClockActions(const JulianDate& time);
+    void updateTracking(const JulianDate& time);
     std::function<void(const PickResult&)> pickCallback; // guarded by `mutex`
     PickResult sharedLastPick;                           // guarded by `mutex`
     bgfx::ProgramHandle tileProgram      = BGFX_INVALID_HANDLE;
@@ -782,6 +797,70 @@ void GlobeViewer::Impl::sampleSurface(double deltaTime) {
     }
 }
 
+void GlobeViewer::Impl::handleClockActions(const JulianDate&) {
+    if (input.consume(ControlAction::ClockTogglePlay)) {
+        clock.setShouldAnimate(!clock.shouldAnimate());
+    }
+    if (input.consume(ControlAction::ClockFaster)) {
+        const double m = clock.multiplier();
+        clock.setMultiplier(std::abs(m) < 1e-9 ? 1.0 : std::clamp(m * 2.0, -1.0e7, 1.0e7));
+    }
+    if (input.consume(ControlAction::ClockSlower)) {
+        const double m = clock.multiplier();
+        clock.setMultiplier(std::abs(m) < 1e-9 ? 1.0 : (std::abs(m) < 1e-3 ? m : m * 0.5));
+    }
+    if (input.consume(ControlAction::ClockReverse)) {
+        const double m = clock.multiplier();
+        clock.setMultiplier(std::abs(m) < 1e-9 ? -1.0 : -m);
+    }
+    if (input.consume(ControlAction::ToggleTracking)) {
+        std::lock_guard<std::mutex> lock(mutex);
+        trackedShared  = !trackedShared.empty() ? std::string() : lastPick.entityId;
+        trackedChanged = true;
+    }
+}
+
+// Where an entity is at `time`: its time-dynamic position, else where it was
+// built (ground-clamped heights included).
+std::optional<glm::dvec3> GlobeViewer::Impl::trackedPosition(const std::string& id, const JulianDate& time) {
+    const std::shared_ptr<const Entity> entity = entityManager.findEntity(id);
+    if (!entity || !entity->availabilityIntervals.isAvailableAt(time)) {
+        return std::nullopt;
+    }
+    if (entity->positionProperty) {
+        return entity->positionProperty->evaluateEcefSeconds(time.secondsDifference(entity->positionProperty->epoch()));
+    }
+    if (const auto anchor = entityRenderer.anchorOf(id)) {
+        return anchor;
+    }
+    return vectormath::toEcef(entity->position.value);
+}
+
+void GlobeViewer::Impl::updateTracking(const JulianDate& time) {
+    {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (trackedChanged) {
+            trackedChanged = false;
+            trackedEntity  = trackedShared;
+            trackNeedsBegin = !trackedEntity.empty();
+            if (trackedEntity.empty()) {
+                camera.endTracking();
+            }
+        }
+    }
+    if (trackedEntity.empty()) {
+        return;
+    }
+    if (const auto position = trackedPosition(trackedEntity, time)) {
+        if (trackNeedsBegin || !camera.isTracking()) {
+            camera.beginTracking(*position, 2.0);
+            trackNeedsBegin = false;
+        } else {
+            camera.updateTracking(*position);
+        }
+    }
+}
+
 bool GlobeViewer::Impl::renderFrame() {
     if (gSignalQuit.load() || quitRequested.load()) {
         return false;
@@ -801,6 +880,12 @@ bool GlobeViewer::Impl::renderFrame() {
         }
         if (queuedView) {
             camera.setView(*queuedView);
+            // An explicit camera pose lets go of a tracked entity.
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!trackedShared.empty()) {
+                trackedShared.clear();
+                trackedChanged = true;
+            }
         }
     }
     // Window events go to the input controller (and tell us about a close).
@@ -845,6 +930,13 @@ bool GlobeViewer::Impl::renderFrame() {
     const uint32_t width  = bgfxContext.getWidth();
     const uint32_t height = bgfxContext.getHeight();
 
+    // Simulation time for this frame. A long stall (start-up, a breakpoint)
+    // must not make the clock jump.
+    const JulianDate simTime = clock.tick(std::min(deltaTime, 0.5));
+    const double wallSeconds = std::chrono::duration<double>(now - wallStart).count();
+    handleClockActions(simTime);
+    updateTracking(simTime);
+
     input.update(deltaTime);
     sampleSurface(deltaTime);
 
@@ -870,7 +962,9 @@ bool GlobeViewer::Impl::renderFrame() {
 
     // Compute sun direction in ECEF around camera's local ENU frame.
     const glm::vec3 sunDirEcef =
-        computeSunDirectionEcef(camera.getPositionEcef(), config.lighting.sunAzimuthDeg, config.lighting.sunElevationDeg);
+        config.lighting.sunFromClock
+            ? glm::vec3(sunDirectionEcef(simTime))
+            : computeSunDirectionEcef(camera.getPositionEcef(), config.lighting.sunAzimuthDeg, config.lighting.sunElevationDeg);
     const glm::vec4 sunDirIntensity(sunDirEcef, config.lighting.sunIntensity);
     const glm::vec4 sunColorAmbient(1.0f, 0.96f, 0.90f, config.lighting.ambientStrength);
     const glm::vec4 camLocalUp(glm::vec3(camera.getLocalUpEcef()), 0.0f);
@@ -1041,6 +1135,7 @@ bool GlobeViewer::Impl::renderFrame() {
     }
 
     // Entities: sync with the manager, draw, then standalone models with the tile program.
+    entityRenderer.setTime(simTime, wallSeconds);
     entityRenderer.update(
         entityManager,
         [this](double lonDeg, double latDeg) -> std::optional<double> {
@@ -1084,6 +1179,13 @@ bool GlobeViewer::Impl::renderFrame() {
                             entityRenderer.stats().drawCalls,
                             entityRenderer.stats().pending > 0 ? " | building..." : "");
     }
+    {
+        const ClockSettings c = clock.settings();
+        const char* rangeName = c.range == ClockRange::Clamped ? "clamped" : c.range == ClockRange::LoopStop ? "loop" : "unbounded";
+        bgfx::dbgTextPrintf(0, 7, 0x0b, "Time: %s | x%g | %s | %s%s%s", simTime.toIso8601(1).c_str(), c.multiplier,
+                            c.shouldAnimate && c.multiplier != 0.0 ? "playing" : "paused", rangeName,
+                            trackedEntity.empty() ? "" : " | tracking ", trackedEntity.c_str());
+    }
     // Help line from the bindings in effect (first binding of each action).
     {
         const ControlSettings& controls = input.settings();
@@ -1114,6 +1216,11 @@ bool GlobeViewer::Impl::renderFrame() {
         add(ControlAction::ResetView, "Home");
         add(ControlAction::Pick, "Pick");
         add(ControlAction::SunAzimuthDecrease, "Sun");
+        add(ControlAction::ClockTogglePlay, "Play/Pause");
+        add(ControlAction::ClockFaster, "Faster");
+        add(ControlAction::ClockSlower, "Slower");
+        add(ControlAction::ClockReverse, "Reverse");
+        add(ControlAction::ToggleTracking, "Track");
         add(ControlAction::Quit, "Quit");
         bgfx::dbgTextPrintf(0, 3, 0x08, "%s", help.c_str());
 
@@ -1432,6 +1539,11 @@ void GlobeViewer::setCameraView(const GlobeCamera::View& view) {
         _impl->camera.setView(view);
         std::lock_guard<std::mutex> lock(_impl->mutex);
         _impl->cameraSnapshot = view;
+        // An explicit pose lets go of a tracked entity.
+        if (!_impl->trackedShared.empty()) {
+            _impl->trackedShared.clear();
+            _impl->trackedChanged = true;
+        }
         return;
     }
     std::lock_guard<std::mutex> lock(_impl->mutex);
@@ -1451,7 +1563,35 @@ bool GlobeViewer::setEntityVisible(const EntityId& id, bool visible) {
 }
 
 VectorSourceResult GlobeViewer::addVectorSource(const VectorSource& source) {
-    return _impl->entityManager.addVectorSource(source);
+    VectorSourceResult result = _impl->entityManager.addVectorSource(source);
+    if (source.applyClock && result.clock) {
+        _impl->clock.setSettings(*result.clock);
+    }
+    return result;
+}
+
+// --- Simulation clock ---------------------------------------------------------
+
+Clock& GlobeViewer::clock() noexcept { return _impl->clock; }
+ClockSettings GlobeViewer::clockSettings() const { return _impl->clock.settings(); }
+void GlobeViewer::setClockSettings(const ClockSettings& settings) { _impl->clock.setSettings(settings); }
+JulianDate GlobeViewer::currentTime() const { return _impl->clock.currentTime(); }
+void GlobeViewer::setCurrentTime(const JulianDate& time) { _impl->clock.setCurrentTime(time); }
+void GlobeViewer::setClockMultiplier(double multiplier) { _impl->clock.setMultiplier(multiplier); }
+void GlobeViewer::setClockRange(ClockRange range) { _impl->clock.setRange(range); }
+void GlobeViewer::setShouldAnimate(bool animate) { _impl->clock.setShouldAnimate(animate); }
+
+// --- Tracked entity ---------------------------------------------------------------
+
+void GlobeViewer::setTrackedEntity(const EntityId& id) {
+    std::lock_guard<std::mutex> lock(_impl->mutex);
+    _impl->trackedShared  = id;
+    _impl->trackedChanged = true;
+}
+
+EntityId GlobeViewer::trackedEntity() const {
+    std::lock_guard<std::mutex> lock(_impl->mutex);
+    return _impl->trackedShared;
 }
 
 size_t GlobeViewer::removeVectorSource(const std::string& layerId) {

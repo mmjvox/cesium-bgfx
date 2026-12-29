@@ -2,6 +2,7 @@
 
 #include "FontAtlas.h"
 
+#include <cesium_bgfx/SampledPositionProperty.h>
 #include <cesium_bgfx/VectorMath.h>
 
 #include <CesiumGeospatial/Ellipsoid.h>
@@ -11,6 +12,7 @@
 #include <CesiumImage/ImageDecoder.h>
 
 #include <glm/gtc/matrix_transform.hpp>
+#include <glm/gtc/quaternion.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <glm/mat4x4.hpp>
 
@@ -33,8 +35,10 @@ constexpr size_t kLineGroupSegments = 255;  // segments per line chunk (own floa
 constexpr size_t kMaxQuadsPerChunk  = 16384; // shared 16-bit quad index buffer
 constexpr double kBuildBudgetSeconds = 0.005;
 constexpr double kEpochIntervalSeconds = 1.5;
+constexpr size_t kMaxPathSegments      = 2048; // per path, per frame
+constexpr uint32_t kMaxParticles       = 8192; // pool slots of one emitter (quads share the 16-bit quad index buffer)
 
-using Clock = std::chrono::steady_clock;
+using SteadyClock = std::chrono::steady_clock;
 
 struct VecVertex {
     float x, y, z;
@@ -200,6 +204,15 @@ struct EntityRenderer::Impl {
         glm::dmat4 modelTransform{1.0};
         double modelRadius = 0.0;
         bool modelFailed   = false;
+        std::vector<glm::dmat4> modelLocal; // each primitive's matrix relative to modelTransform
+        int modelShapeSlot = -1;
+        // Time-dynamic state
+        bool dynamic        = false; // the entity has a positionProperty
+        bool available      = true;
+        bool shapesSuppressed = false;
+        bool anchorValid    = true;
+        glm::dvec3 anchor{0.0};      // ECEF of the entity now (dynamic) or as built (static)
+        std::optional<glm::dquat> lastRotation; // last orientation of a velocity-oriented model
     };
 
     // The state of a build: ground lookups and the time budget.
@@ -218,7 +231,7 @@ struct EntityRenderer::Impl {
                 gpu.groundCache[key] = std::nullopt;
                 return 0.0;
             }
-            if (impl.samplesThisFrame > 0 && Clock::now() > impl.deadline) {
+            if (impl.samplesThisFrame > 0 && SteadyClock::now() > impl.deadline) {
                 incomplete = true;
                 return 0.0;
             }
@@ -263,17 +276,37 @@ struct EntityRenderer::Impl {
     Stats stats;
 
     EntityRenderer::HeightSampler sampler;
-    Clock::time_point deadline;
+    SteadyClock::time_point deadline;
     uint32_t samplesThisFrame = 0;
     uint64_t epoch            = 1;
     uint64_t lastGroundVersion = ~0ull;
-    Clock::time_point lastEpochBump{};
+    SteadyClock::time_point lastEpochBump{};
     // What the last full pass saw: nothing to do while all of these hold still.
     uint64_t syncedVersion = ~0ull;
     uint64_t syncedEpoch   = 0;
     uint32_t syncedPending = 0;
 
     std::set<std::string> warnedImages;
+
+    // Time
+    JulianDate simTime;
+    double wallSeconds = 0.0;
+    // Paths: scratch reused every frame (no per-frame allocation once warm).
+    std::vector<double> pathSeconds;
+    std::vector<glm::dvec3> pathPoints;
+    std::vector<float> pathAlpha;
+    std::vector<VecVertex> pathVertices;
+    struct PathGroup {
+        glm::dvec3 center;
+        uint32_t firstVertex, vertexCount;
+    };
+    std::vector<PathGroup> pathGroups;
+    // Particles
+    bgfx::ProgramHandle particleProgram = BGFX_INVALID_HANDLE;
+    bgfx::VertexBufferHandle particleVbh = BGFX_INVALID_HANDLE;
+    bgfx::UniformHandle uPart[11] = {BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE,
+                                     BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE,
+                                     BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE, BGFX_INVALID_HANDLE};
 
     // ---- images ------------------------------------------------------------
     // Takes a reference on the image (release it with releaseImage(usedKey)).
@@ -424,6 +457,7 @@ struct EntityRenderer::Impl {
             BgfxPrepareRendererResources::freeStandaloneModel(gpu.model);
             gpu.model = nullptr;
             gpu.modelUri.clear();
+            gpu.modelLocal.clear();
         }
     }
 
@@ -695,35 +729,77 @@ struct EntityRenderer::Impl {
         out.push_back(std::move(chunk));
     }
 
+    // Model-to-ECEF matrix of a model at `anchor` with a rotation into the local
+    // East-North-Up frame (forward = north at identity).
+    static glm::dmat4 modelTransformFor(const glm::dvec3& anchor, const glm::dquat& enuRotation, double scale) {
+        const glm::dmat4 enu = CesiumGeospatial::GlobeTransforms::eastNorthUpToFixedFrame(
+            anchor, CesiumGeospatial::Ellipsoid::WGS84);
+        // glTF faces +Z, which is south after the Y-up to Z-up conversion: turn it north.
+        const glm::dmat4 rotation = glm::rotate(glm::mat4_cast(enuRotation), kPi, glm::dvec3(0.0, 0.0, 1.0));
+        return enu * rotation * glm::scale(glm::dmat4(1.0), glm::dvec3(scale));
+    }
+
+    // The model's orientation now: its fixed heading / pitch / roll, or what
+    // the entity's orientation property says.
+    glm::dquat modelRotation(const Entity& e, const ModelGraphics& g, const glm::dvec3& anchor,
+                             std::optional<glm::dquat>& last) const {
+        glm::dquat rotation = headingPitchRollToEnu(g.headingDeg, g.pitchDeg, g.rollDeg);
+        if (!e.orientation) {
+            return rotation;
+        }
+        if (e.orientation->source == OrientationGraphics::Source::Sampled) {
+            if (e.orientation->sampled) {
+                if (const auto q = e.orientation->sampled->evaluate(simTime)) {
+                    rotation = bodyQuaternionToEnu(*q, anchor);
+                }
+            }
+        } else if (e.positionProperty) {
+            if (const auto v = e.positionProperty->velocityEcef(simTime)) {
+                if (const auto hpr = headingPitchFromVelocity(anchor, *v)) {
+                    last = headingPitchRollToEnu(hpr->headingDeg, hpr->pitchDeg, hpr->rollDeg);
+                }
+            }
+            if (last) {
+                rotation = *last;
+            }
+        }
+        return rotation;
+    }
+
+    static void applyModelTransform(Gpu& gpu, const glm::dmat4& transform) {
+        if (!gpu.model) {
+            return;
+        }
+        const size_t n = std::min(gpu.model->primitives.size(), gpu.modelLocal.size());
+        for (size_t i = 0; i < n; ++i) {
+            gpu.model->primitives[i].modelToEcef = transform * gpu.modelLocal[i];
+        }
+        gpu.modelTransform = transform;
+    }
+
     void buildModel(const Entity& e, const ModelGraphics& g, Gpu& gpu, Ground& ground, std::vector<Chunk>&) {
         gpu.needsGround |= g.heightMode != HeightMode::Absolute;
         const LonLatHeight& p = e.position.value;
-        const glm::dvec3 anchor = vectormath::toEcef({p.lonDeg, p.latDeg, ground.resolve(p, g.heightMode)});
-
-        const glm::dmat4 enu = CesiumGeospatial::GlobeTransforms::eastNorthUpToFixedFrame(
-            anchor, CesiumGeospatial::Ellipsoid::WGS84);
-        glm::dmat4 rotation(1.0);
-        rotation = glm::rotate(rotation, -g.headingDeg * kDegToRad, glm::dvec3(0.0, 0.0, 1.0));
-        rotation = glm::rotate(rotation, g.pitchDeg * kDegToRad, glm::dvec3(1.0, 0.0, 0.0));
-        rotation = glm::rotate(rotation, g.rollDeg * kDegToRad, glm::dvec3(0.0, 1.0, 0.0));
-        // glTF faces +Z, which is south after the Y-up to Z-up conversion: turn it north.
-        rotation = glm::rotate(rotation, kPi, glm::dvec3(0.0, 0.0, 1.0));
-        const glm::dmat4 transform = enu * rotation * glm::scale(glm::dmat4(1.0), glm::dvec3(g.scale));
+        glm::dvec3 anchor;
+        if (const auto now = e.positionProperty ? e.positionProperty->evaluateEcef(simTime) : std::nullopt) {
+            anchor = *now;
+        } else {
+            anchor = vectormath::toEcef({p.lonDeg, p.latDeg, ground.resolve(p, g.heightMode)});
+        }
+        const glm::dmat4 transform =
+            modelTransformFor(anchor, modelRotation(e, g, anchor, gpu.lastRotation), static_cast<double>(g.scale));
 
         if (!gpu.model && gpu.modelFailed && gpu.modelUri == g.uri) {
             return; // already known to be unusable
         }
         if (gpu.model && gpu.modelUri == g.uri) {
             // Same model: only move it.
-            const glm::dmat4 delta = transform * glm::inverse(gpu.modelTransform);
-            for (BgfxPrimitiveRenderResource& prim : gpu.model->primitives) {
-                prim.modelToEcef = delta * prim.modelToEcef;
-            }
-            gpu.modelTransform = transform;
+            applyModelTransform(gpu, transform);
         } else {
             if (gpu.model) {
                 BgfxPrepareRendererResources::freeStandaloneModel(gpu.model);
                 gpu.model = nullptr;
+                gpu.modelLocal.clear();
             }
             gpu.modelFailed = true;
             gpu.modelUri    = g.uri;
@@ -747,6 +823,13 @@ struct EntityRenderer::Impl {
             }
             gpu.modelFailed    = false;
             gpu.modelTransform = transform;
+            // Remember each primitive relative to the placement, so moving the
+            // model later is one multiplication (no drift from repeated deltas).
+            const glm::dmat4 inverse = glm::inverse(transform);
+            gpu.modelLocal.clear();
+            for (const BgfxPrimitiveRenderResource& prim : gpu.model->primitives) {
+                gpu.modelLocal.push_back(inverse * prim.modelToEcef);
+            }
         }
 
         // Bounding sphere for picking.
@@ -764,6 +847,7 @@ struct EntityRenderer::Impl {
         shape.id     = e.id;
         shape.points = {anchor};
         shape.radius = radius;
+        gpu.modelShapeSlot = static_cast<int>(gpu.shapes.size());
         gpu.shapes.push_back(std::move(shape));
     }
 
@@ -788,6 +872,8 @@ struct EntityRenderer::Impl {
         scratch.modelUri       = gpu.modelUri;
         scratch.modelFailed    = gpu.modelFailed;
         scratch.modelTransform = gpu.modelTransform;
+        scratch.modelLocal     = std::move(gpu.modelLocal);
+        scratch.lastRotation   = gpu.lastRotation;
         Ground g2{*this, scratch};
 
         if (e.polygon) {
@@ -796,10 +882,21 @@ struct EntityRenderer::Impl {
         if (e.polyline) {
             buildPolyline(*e.polyline, scratch, g2, chunks);
         }
-        const bool hasPoint = e.billboard || e.label || e.model;
-        if (hasPoint) {
-            const HeightMode mode = e.billboard ? e.billboard->heightMode : (e.label ? e.label->heightMode : e.model->heightMode);
-            scratch.needsGround |= mode != HeightMode::Absolute;
+        // Where the entity sits (for particle emitters and as a static anchor).
+        HeightMode anchorMode = HeightMode::Absolute;
+        if (e.billboard) {
+            anchorMode = e.billboard->heightMode;
+        } else if (e.label) {
+            anchorMode = e.label->heightMode;
+        } else if (e.model) {
+            anchorMode = e.model->heightMode;
+        } else if (e.particleSystem) {
+            anchorMode = e.particleSystem->heightMode;
+        }
+        scratch.needsGround |= anchorMode != HeightMode::Absolute;
+        if (e.billboard || e.label || e.model || e.particleSystem) {
+            const LonLatHeight& p = e.position.value;
+            scratch.anchor = vectormath::toEcef({p.lonDeg, p.latDeg, g2.resolve(p, anchorMode)});
         }
         if (e.billboard) {
             buildBillboard(e, *e.billboard, scratch, g2, chunks);
@@ -823,6 +920,8 @@ struct EntityRenderer::Impl {
             gpu.modelUri       = scratch.modelUri;
             gpu.modelFailed    = scratch.modelFailed;
             gpu.modelTransform = scratch.modelTransform;
+            gpu.modelLocal     = std::move(scratch.modelLocal);
+            gpu.lastRotation   = scratch.lastRotation;
             return false;
         }
 
@@ -832,13 +931,20 @@ struct EntityRenderer::Impl {
         gpu.modelUri       = scratch.modelUri;
         gpu.modelFailed    = scratch.modelFailed;
         gpu.modelTransform = scratch.modelTransform;
+        gpu.modelLocal     = std::move(scratch.modelLocal);
+        gpu.lastRotation   = scratch.lastRotation;
         if (!e.model && gpu.model) {
             BgfxPrepareRendererResources::freeStandaloneModel(gpu.model);
             gpu.model = nullptr;
             gpu.modelUri.clear();
+            gpu.modelLocal.clear();
         }
         gpu.shapes     = std::move(scratch.shapes);
-        gpu.needsGround = scratch.needsGround;
+        gpu.modelShapeSlot = scratch.modelShapeSlot;
+        gpu.anchor      = scratch.anchor;
+        gpu.dynamic     = e.positionProperty != nullptr;
+        // A time-dynamic position replaces the ground-clamped one: no re-clamping.
+        gpu.needsGround = scratch.needsGround && !gpu.dynamic;
         for (Chunk& chunk : chunks) {
             upload(chunk);
             gpu.chunks.push_back(std::move(chunk));
@@ -849,6 +955,242 @@ struct EntityRenderer::Impl {
         gpu.groundEpoch = epoch;
         shapesDirty     = true;
         return true;
+    }
+
+    // ---- time-dynamic drawing ----------------------------------------------------
+    std::vector<Gpu*> activePaths;
+    std::vector<Gpu*> activeParticles;
+
+    struct FrameParams {
+        bgfx::ViewId view;
+        glm::dvec3 eye;
+        float fbW, fbH, focal, ratio, nearPlane;
+        bgfx::TextureHandle white;
+    };
+
+    // Draws the entity's path around the current time as a screen-space-width
+    // polyline in a transient vertex buffer (rebuilt every frame from the
+    // sampled position: no persistent GPU resources, no per-frame allocation
+    // once the scratch vectors have grown).
+    void drawPath(Gpu& gpu, const FrameParams& f) {
+        const Entity& e                   = *gpu.entity;
+        const PathGraphics& pg            = *e.path;
+        const SampledPositionProperty& pos = *e.positionProperty;
+        if (pos.size() < 2) {
+            return;
+        }
+        const JulianDate& epoch = pos.epoch();
+        const double first      = pos.firstTime().secondsDifference(epoch);
+        const double last       = pos.lastTime().secondsDifference(epoch);
+        const double now        = simTime.secondsDifference(epoch);
+        double a                = pg.trailTimeSeconds ? now - std::max(0.0, *pg.trailTimeSeconds) : first;
+        double b                = pg.leadTimeSeconds ? now + std::max(0.0, *pg.leadTimeSeconds) : last;
+        a = std::max(a, first);
+        b = std::min(b, last);
+        if (!(b > a)) {
+            return;
+        }
+        const double head = std::clamp(now, a, b);
+        double step       = std::max(pg.resolutionSeconds, 1.0e-3);
+        if ((b - a) / step > static_cast<double>(kMaxPathSegments - 2)) {
+            step = (b - a) / static_cast<double>(kMaxPathSegments - 2);
+        }
+
+        // Times: the ends, the current time, and a grid fixed to the epoch (so
+        // the shape of the path does not shimmer as time passes).
+        constexpr double kMinGap = 1.0e-3;
+        pathSeconds.clear();
+        pathSeconds.push_back(a);
+        bool headDone = head <= a + kMinGap;
+        for (double k = std::ceil(a / step); k * step < b; k += 1.0) {
+            const double t = k * step;
+            if (!headDone && head < t) {
+                if (head - pathSeconds.back() > kMinGap) {
+                    pathSeconds.push_back(head);
+                }
+                headDone = true;
+            }
+            if (t - pathSeconds.back() > kMinGap && b - t > kMinGap) {
+                pathSeconds.push_back(t);
+            }
+        }
+        if (!headDone && head - pathSeconds.back() > kMinGap && b - head > kMinGap) {
+            pathSeconds.push_back(head);
+        }
+        pathSeconds.push_back(b);
+
+        pathPoints.clear();
+        pathAlpha.clear();
+        for (const double t : pathSeconds) {
+            if (const auto p = pos.evaluateEcefSeconds(t)) {
+                pathPoints.push_back(*p);
+                const double fade = (t >= head || head <= a) ? 1.0 : (t - a) / (head - a);
+                pathAlpha.push_back(pg.fadeTrail ? static_cast<float>(std::clamp(fade, 0.0, 1.0)) : 1.0f);
+            }
+        }
+        if (pathPoints.size() < 2) {
+            return;
+        }
+
+        pathVertices.clear();
+        pathGroups.clear();
+        const size_t segments = pathPoints.size() - 1;
+        for (size_t firstSeg = 0; firstSeg < segments; firstSeg += kLineGroupSegments) {
+            const size_t lastSeg = std::min(segments, firstSeg + kLineGroupSegments);
+            PathGroup group;
+            group.center      = pathPoints[firstSeg];
+            group.firstVertex = static_cast<uint32_t>(pathVertices.size());
+            double along      = 0.0;
+            for (size_t i = firstSeg; i < lastSeg; ++i) {
+                const glm::dvec3 pa = pathPoints[i] - group.center;
+                const glm::dvec3 pb = pathPoints[i + 1] - group.center;
+                const double len    = glm::length(pathPoints[i + 1] - pathPoints[i]);
+                const auto colorOf  = [](float alpha) {
+                    return (static_cast<uint32_t>(std::lround(std::clamp(alpha, 0.0f, 1.0f) * 255.0f)) << 24) | 0x00FFFFFFu;
+                };
+                const uint32_t ca = colorOf(pathAlpha[i]), cb = colorOf(pathAlpha[i + 1]);
+                const auto make   = [](const glm::dvec3& own, const glm::dvec3& other, float side, double along2, uint32_t color) {
+                    return VecVertex{static_cast<float>(own.x),   static_cast<float>(own.y),   static_cast<float>(own.z),
+                                     static_cast<float>(other.x), static_cast<float>(other.y), static_cast<float>(other.z),
+                                     side, static_cast<float>(along2), color};
+                };
+                pathVertices.push_back(make(pa, pb, -1.0f, along, ca));
+                pathVertices.push_back(make(pa, pb, 1.0f, along, ca));
+                pathVertices.push_back(make(pb, pa, 1.0f, along + len, cb));
+                pathVertices.push_back(make(pb, pa, -1.0f, along + len, cb));
+                along += len;
+            }
+            group.vertexCount = static_cast<uint32_t>(pathVertices.size()) - group.firstVertex;
+            pathGroups.push_back(group);
+        }
+
+        const uint32_t total = static_cast<uint32_t>(pathVertices.size());
+        if (bgfx::getAvailTransientVertexBuffer(total, layout) < total) {
+            return; // out of transient memory this frame
+        }
+        bgfx::TransientVertexBuffer tvb;
+        bgfx::allocTransientVertexBuffer(&tvb, total, layout);
+        std::memcpy(tvb.data, pathVertices.data(), static_cast<size_t>(total) * sizeof(VecVertex));
+
+        const float glow = pg.style == LineStyle::Glow ? std::max(0.25f, pg.glowPower) : 0.0f;
+        const glm::vec4 tint = pg.color.vec();
+        const glm::vec4 p0(1.0f, 0.0f, f.fbW, f.fbH);
+        const glm::vec4 p1(pg.widthPixels * f.ratio, 0.0f, glow, f.nearPlane);
+        const glm::vec4 p2(f.focal, 0.0f, 0.0f, 1.0f); // w: tight caps, the path is many short segments
+        const glm::vec4 zero(0.0f);
+        for (const PathGroup& group : pathGroups) {
+            glm::dmat4 model(1.0);
+            model[3] = glm::dvec4(group.center - f.eye, 1.0);
+            const glm::mat4 modelF(model);
+            bgfx::setTransform(glm::value_ptr(modelF));
+            bgfx::setVertexBuffer(0, &tvb, group.firstVertex, group.vertexCount);
+            bgfx::setIndexBuffer(quadIndexBuffer, 0, group.vertexCount / 4 * 6);
+            bgfx::setUniform(uParams0, glm::value_ptr(p0));
+            bgfx::setUniform(uParams1, glm::value_ptr(p1));
+            bgfx::setUniform(uParams2, glm::value_ptr(p2));
+            bgfx::setUniform(uTint, glm::value_ptr(tint));
+            bgfx::setUniform(uColor2, glm::value_ptr(zero));
+            bgfx::setTexture(0, uTex, f.white);
+            bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | context->depthTestState(true) |
+                           BGFX_STATE_BLEND_ALPHA | BGFX_STATE_MSAA);
+            bgfx::submit(f.view, program);
+            ++stats.drawCalls;
+        }
+        ++stats.paths;
+    }
+
+    static double positiveMod(double x, double m) {
+        const double r = std::fmod(x, m);
+        return r < 0.0 ? r + m : r;
+    }
+
+    // Submits one particle system: a pool of quads whose state the vertex
+    // shader derives from the uniforms below (see vs_particle.sc).
+    void drawParticles(Gpu& gpu, const FrameParams& f) {
+        const Entity& e                  = *gpu.entity;
+        const ParticleSystemGraphics& pg = *e.particleSystem;
+        const double rate                = std::max(0.0, pg.emissionRate);
+        const double lifeMax             = std::max({pg.lifetimeMaxSeconds, pg.lifetimeMinSeconds, 0.01});
+        const double lifeMin             = std::clamp(pg.lifetimeMinSeconds, 0.0, lifeMax);
+        if (rate <= 0.0) {
+            return;
+        }
+        const uint32_t cap = std::clamp<uint32_t>(static_cast<uint32_t>(std::max(1, pg.maxParticles)), 1u, kMaxParticles);
+        const uint32_t N   = std::clamp<uint32_t>(static_cast<uint32_t>(std::ceil(rate * lifeMax)) + 1u, 1u, cap);
+
+        // How many particles have been emitted, and how far into the next one.
+        double t;
+        double emitted = static_cast<double>(N);
+        if (pg.timeSource == ParticleTimeSource::Wall) {
+            t = wallSeconds;
+        } else {
+            std::optional<JulianDate> start = pg.startTime;
+            if (!start && !e.availabilityIntervals.empty()) {
+                start = e.availabilityIntervals.start();
+            }
+            if (start) {
+                t = simTime.secondsDifference(*start);
+                if (t < 0.0) {
+                    return; // not started yet
+                }
+                emitted = std::floor(t * rate) + 1.0;
+            } else {
+                t = simTime.secondsDifference(JulianDate()); // forever: only the phase matters
+            }
+        }
+        const double kNow    = std::floor(t * rate);
+        const double frac    = t * rate - kNow;
+        const double kModN   = positiveMod(kNow, static_cast<double>(N));
+        const double kMod16  = positiveMod(kNow, 65536.0);
+        const double liveCnt = std::min(emitted, static_cast<double>(N));
+
+        const glm::dmat3 enu = enuBasisAt(gpu.anchor);
+        glm::dvec3 axis = pg.direction;
+        axis = glm::dot(axis, axis) > 1e-12 ? glm::normalize(axis) : glm::dvec3(0.0, 0.0, 1.0);
+        glm::dvec3 velocityEnu(0.0);
+        if (pg.leaveTrail && gpu.dynamic && pg.timeSource == ParticleTimeSource::Simulation) {
+            if (const auto v = e.positionProperty->velocityEcef(simTime)) {
+                velocityEnu = glm::transpose(enu) * *v;
+            }
+        }
+
+        const glm::vec4 uniforms[11] = {
+            glm::vec4(static_cast<float>(N), static_cast<float>(kModN), static_cast<float>(frac), static_cast<float>(liveCnt)),
+            glm::vec4(static_cast<float>(rate), static_cast<float>(lifeMin), static_cast<float>(lifeMax), static_cast<float>(kMod16)),
+            glm::vec4(static_cast<float>(pg.speedMinMetersPerSecond), static_cast<float>(pg.speedMaxMetersPerSecond),
+                      static_cast<float>(std::cos(std::clamp(pg.coneHalfAngleDeg, 0.0, 180.0) * kDegToRad)),
+                      static_cast<float>(pg.seed % 997u)),
+            glm::vec4(pg.startSizeMeters, pg.endSizeMeters, pg.softness, 0.0f),
+            glm::vec4(glm::vec3(pg.gravity), 0.0f),
+            glm::vec4(glm::vec3(pg.wind), 0.0f),
+            glm::vec4(glm::vec3(pg.emitterHalfExtent), 0.0f),
+            glm::vec4(glm::vec3(axis), 0.0f),
+            glm::vec4(glm::vec3(velocityEnu), 0.0f),
+            pg.startColor.vec(),
+            pg.endColor.vec(),
+        };
+        for (int i = 0; i < 11; ++i) {
+            bgfx::setUniform(uPart[i], glm::value_ptr(uniforms[i]));
+        }
+
+        // The emitter's East-North-Up frame, relative to the eye.
+        const glm::dvec3 origin = gpu.anchor + enu * pg.offset;
+        glm::dmat4 model(1.0);
+        model[0] = glm::dvec4(enu[0], 0.0);
+        model[1] = glm::dvec4(enu[1], 0.0);
+        model[2] = glm::dvec4(enu[2], 0.0);
+        model[3] = glm::dvec4(origin - f.eye, 1.0);
+        const glm::mat4 modelF(model);
+        bgfx::setTransform(glm::value_ptr(modelF));
+        bgfx::setVertexBuffer(0, particleVbh, 0, N * 4);
+        bgfx::setIndexBuffer(quadIndexBuffer, 0, N * 6);
+        bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | context->depthTestState(true) |
+                       (pg.blend == ParticleBlend::Additive ? BGFX_STATE_BLEND_ADD : BGFX_STATE_BLEND_ALPHA) |
+                       BGFX_STATE_MSAA);
+        bgfx::submit(f.view, particleProgram);
+        ++stats.drawCalls;
+        ++stats.particleSystems;
+        stats.particlesPooled += N;
     }
 
     void flattenShapes() {
@@ -911,6 +1253,32 @@ bool EntityRenderer::init(const BgfxContext& context, BgfxPrepareRendererResourc
     }
     s.quadIndexBuffer = bgfx::createIndexBuffer(bgfx::copy(indices.data(), static_cast<uint32_t>(indices.size() * 2)));
 
+    // Particle systems: a pool of kMaxParticles camera-facing quads (corner, slot).
+    s.particleProgram = context.loadProgram("vs_particle", "fs_particle");
+    if (!bgfx::isValid(s.particleProgram)) {
+        std::fprintf(stderr, "Failed to load the particle shader program (vs_particle / fs_particle).\n");
+    } else {
+        static const char* kNames[11] = {"u_partTime",  "u_partEmit",  "u_partShape", "u_partSize",   "u_partGravity", "u_partWind",
+                                         "u_partBox",   "u_partAxis",  "u_partVel",   "u_partColor0", "u_partColor1"};
+        for (int i = 0; i < 11; ++i) {
+            s.uPart[i] = bgfx::createUniform(kNames[i], bgfx::UniformType::Vec4);
+        }
+        bgfx::VertexLayout particleLayout;
+        particleLayout.begin().add(bgfx::Attrib::Position, 3, bgfx::AttribType::Float).end();
+        std::vector<float> corners;
+        corners.reserve(static_cast<size_t>(kMaxParticles) * 12);
+        for (uint32_t slot = 0; slot < kMaxParticles; ++slot) {
+            // Same corner order as the sprite quads (top-left, top-right, bottom-left, bottom-right).
+            const float f = static_cast<float>(slot);
+            for (const auto& c : {std::pair<float, float>{-1, 1}, {1, 1}, {-1, -1}, {1, -1}}) {
+                corners.push_back(c.first);
+                corners.push_back(c.second);
+                corners.push_back(f);
+            }
+        }
+        s.particleVbh = bgfx::createVertexBuffer(bgfx::copy(corners.data(), static_cast<uint32_t>(corners.size() * sizeof(float))), particleLayout);
+    }
+
     if (s.font.build(fontPath)) {
         s.fontTexture = bgfx::createTexture2D(
             static_cast<uint16_t>(s.font.width()), static_cast<uint16_t>(s.font.height()), false, 1,
@@ -953,6 +1321,20 @@ void EntityRenderer::shutdown() {
             *u = BGFX_INVALID_HANDLE;
         }
     }
+    for (bgfx::UniformHandle& u : s.uPart) {
+        if (bgfx::isValid(u)) {
+            bgfx::destroy(u);
+            u = BGFX_INVALID_HANDLE;
+        }
+    }
+    if (bgfx::isValid(s.particleVbh)) {
+        bgfx::destroy(s.particleVbh);
+        s.particleVbh = BGFX_INVALID_HANDLE;
+    }
+    if (bgfx::isValid(s.particleProgram)) {
+        bgfx::destroy(s.particleProgram);
+        s.particleProgram = BGFX_INVALID_HANDLE;
+    }
     if (bgfx::isValid(s.program)) {
         bgfx::destroy(s.program);
         s.program = BGFX_INVALID_HANDLE;
@@ -965,14 +1347,19 @@ void EntityRenderer::shutdown() {
     s.syncedVersion     = ~0ull; // rebuild everything after a re-init
 }
 
+void EntityRenderer::setTime(const JulianDate& simulationTime, double wallSeconds) {
+    _impl->simTime     = simulationTime;
+    _impl->wallSeconds = wallSeconds;
+}
+
 void EntityRenderer::update(const EntityManager& manager, const HeightSampler& sampler, uint64_t groundVersion) {
     Impl& s = *_impl;
     if (!s.initialized) {
         return;
     }
-    const auto now   = Clock::now();
+    const auto now   = SteadyClock::now();
     s.sampler        = sampler;
-    s.deadline       = now + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(kBuildBudgetSeconds));
+    s.deadline       = now + std::chrono::duration_cast<SteadyClock::duration>(std::chrono::duration<double>(kBuildBudgetSeconds));
     s.samplesThisFrame = 0;
 
     // Ground changed (tiles loaded / refined): start a new epoch, at most every kEpochIntervalSeconds.
@@ -1023,7 +1410,7 @@ void EntityRenderer::update(const EntityManager& manager, const HeightSampler& s
         if (!stale) {
             continue;
         }
-        if (!first && Clock::now() > s.deadline) {
+        if (!first && SteadyClock::now() > s.deadline) {
             ++pending;
             continue;
         }
@@ -1078,14 +1465,62 @@ void EntityRenderer::render(bgfx::ViewId view, const GlobeCamera& camera, uint32
                         static_cast<float>(px.x) + c.rect.z * c.scale + 1.0f, static_cast<float>(px.y) - c.rect.y * c.scale + 1.0f};
     };
 
+    s.stats.paths           = 0;
+    s.stats.particleSystems = 0;
+    s.stats.particlesPooled = 0;
+    s.activePaths.clear();
+    s.activeParticles.clear();
     for (auto& [id, gpu] : s.entities) {
         if (!gpu.visible || !gpu.built) {
             continue;
         }
+        const Entity& ent = *gpu.entity;
+        // Available at the current time, and (if time-dynamic) somewhere?
+        bool shown = ent.availabilityIntervals.isAvailableAt(s.simTime);
+        if (shown && gpu.dynamic) {
+            if (const auto p = ent.positionProperty->evaluateEcef(s.simTime)) {
+                gpu.anchor = *p;
+            } else {
+                shown = false;
+            }
+        }
+        gpu.available = shown;
+        if (!shown) {
+            for (size_t i = 0; i < gpu.shapes.size(); ++i) {
+                s.shapes[gpu.shapeBase + i].active = false;
+            }
+            gpu.shapesSuppressed = true;
+            continue;
+        }
+        if (gpu.shapesSuppressed) {
+            for (size_t i = 0; i < gpu.shapes.size(); ++i) {
+                s.shapes[gpu.shapeBase + i].active = true;
+            }
+            gpu.shapesSuppressed = false;
+        }
         if (gpu.model) {
+            if (gpu.dynamic || ent.orientation) {
+                const glm::dquat rotation = s.modelRotation(ent, *ent.model, gpu.anchor, gpu.lastRotation);
+                Impl::applyModelTransform(gpu, Impl::modelTransformFor(gpu.anchor, rotation, static_cast<double>(ent.model->scale)));
+                if (gpu.modelShapeSlot >= 0) {
+                    s.shapes[gpu.shapeBase + static_cast<size_t>(gpu.modelShapeSlot)].points[0] = gpu.anchor;
+                }
+            }
             s.modelsToDraw.push_back(gpu.model);
         }
+        if (ent.path && ent.path->show && gpu.dynamic) {
+            s.activePaths.push_back(&gpu);
+        }
+        if (ent.particleSystem && ent.particleSystem->show && bgfx::isValid(s.particleProgram)) {
+            s.activeParticles.push_back(&gpu);
+        }
         for (Chunk& chunk : gpu.chunks) {
+            if (gpu.dynamic && chunk.isPoint) {
+                chunk.center = gpu.anchor;
+                if (chunk.shapeSlot >= 0) {
+                    s.shapes[gpu.shapeBase + static_cast<size_t>(chunk.shapeSlot)].points[0] = gpu.anchor;
+                }
+            }
             chunk.hidden   = false;
             chunk.distance = glm::length(chunk.center - eye);
             if (chunk.isPoint) {
@@ -1132,7 +1567,7 @@ void EntityRenderer::render(bgfx::ViewId view, const GlobeCamera& camera, uint32
         }
     }
     for (auto& [id, gpu] : s.entities) {
-        if (!gpu.visible || !gpu.built) {
+        if (!gpu.visible || !gpu.built || !gpu.available) {
             continue;
         }
         for (Chunk& chunk : gpu.chunks) {
@@ -1144,7 +1579,14 @@ void EntityRenderer::render(bgfx::ViewId view, const GlobeCamera& camera, uint32
 
     // Pass 2: draw (fills, lines, sprites, text: later kinds on top).
     const bgfx::TextureHandle white = s.prepare->getFallbackWhiteTexture();
+    const Impl::FrameParams frame{view, eye, fbW, fbH, focal, static_cast<float>(ratio),
+                                  static_cast<float>(camera.getNearPlane()), white};
     for (int k = 0; k < 4; ++k) {
+        if (k == 2) {
+            for (Impl::Gpu* gpu : s.activePaths) {
+                s.drawPath(*gpu, frame);
+            }
+        }
         for (Chunk* chunk : drawLists[k]) {
             glm::dmat4 model(1.0);
             model[3] = glm::dvec4(chunk->center - eye, 1.0);
@@ -1191,6 +1633,18 @@ void EntityRenderer::render(bgfx::ViewId view, const GlobeCamera& camera, uint32
             ++s.stats.drawCalls;
         }
     }
+    // Particles last: translucent, depth-tested, never written to depth.
+    for (Impl::Gpu* gpu : s.activeParticles) {
+        s.drawParticles(*gpu, frame);
+    }
+}
+
+std::optional<glm::dvec3> EntityRenderer::anchorOf(const EntityId& id) const {
+    const auto it = _impl->entities.find(id);
+    if (it == _impl->entities.end() || !it->second.built) {
+        return std::nullopt;
+    }
+    return it->second.anchor;
 }
 
 const std::vector<EntityPickShape>& EntityRenderer::pickShapes() const noexcept { return _impl->shapes; }

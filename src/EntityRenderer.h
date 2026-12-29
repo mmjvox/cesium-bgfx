@@ -9,6 +9,7 @@
 #include <cesium_bgfx/EntityManager.h>
 #include <cesium_bgfx/EntityPicker.h>
 #include <cesium_bgfx/GlobeCamera.h>
+#include <cesium_bgfx/JulianDate.h>
 
 #include <CesiumAsync/AsyncSystem.h>
 
@@ -36,6 +37,9 @@ public:
         uint32_t entities  = 0;
         uint32_t drawCalls = 0;
         uint32_t pending   = 0; // entities waiting for ground heights / a build slot
+        uint32_t paths     = 0; // time-dynamic paths drawn last frame
+        uint32_t particleSystems = 0; // particle emitters drawn last frame
+        uint32_t particlesPooled = 0; // total pool slots of those emitters (an upper bound of live particles)
     };
 
     EntityRenderer();
@@ -54,11 +58,22 @@ public:
     // changed (`groundVersion` changes), and destroys the removed ones.
     void update(const EntityManager& manager, const HeightSampler& sampler, uint64_t groundVersion);
 
+    // The time of the next render(): the simulation clock decides where
+    // time-dynamic entities are, which are available, and how far paths and
+    // particles have come; `wallSeconds` (any origin, increasing) drives
+    // particle systems that run in real time.
+    void setTime(const JulianDate& simulationTime, double wallSeconds);
+
     // Draws into `view` (depth-tested against what is already there).
     // `windowWidth/Height` are in the units of mouse positions, the
     // framebuffer size in pixels.
     void render(bgfx::ViewId view, const GlobeCamera& camera, uint32_t windowWidth, uint32_t windowHeight,
                 uint32_t framebufferWidth, uint32_t framebufferHeight);
+
+    // Where an entity is (ECEF): where it was built, or, if it has a
+    // time-dynamic position, where it was drawn last frame. Nothing if it is
+    // not built.
+    std::optional<glm::dvec3> anchorOf(const EntityId& id) const;
 
     // Current pick geometry (valid until the next update()).
     const std::vector<EntityPickShape>& pickShapes() const noexcept;

@@ -21,11 +21,16 @@ struct VectorSource {
     // Adding a source with an existing layer name replaces that layer.
     std::string layerId;
     VectorStyleDefaults defaults;
+    // GlobeViewer::addVectorSource: when the file carries a clock (CZML
+    // "document" packet), set the viewer's clock from it and start animating.
+    bool applyClock = true;
 };
 
 struct VectorSourceResult {
     std::string layerId;
     size_t entityCount = 0;
+    // The clock the file asked for (CZML), whether or not it was applied.
+    std::optional<ClockSettings> clock;
     std::vector<std::string> errors;
     std::vector<std::string> warnings;
 
@@ -58,6 +63,9 @@ public:
 
     bool contains(const EntityId& id) const;
     std::optional<Entity> getEntity(const EntityId& id) const;
+    // The entity without copying it (entities are immutable once added), or
+    // null. Cheap enough to call every frame.
+    std::shared_ptr<const Entity> findEntity(const EntityId& id) const;
     std::vector<EntityId> entityIds() const;
     size_t size() const;
 

@@ -90,6 +90,12 @@ bool EntityManager::contains(const EntityId& id) const {
     return _impl->entities.count(id) != 0;
 }
 
+std::shared_ptr<const Entity> EntityManager::findEntity(const EntityId& id) const {
+    std::lock_guard<std::mutex> lock(_impl->mutex);
+    const auto it = _impl->entities.find(id);
+    return it == _impl->entities.end() ? nullptr : it->second.entity;
+}
+
 std::optional<Entity> EntityManager::getEntity(const EntityId& id) const {
     std::lock_guard<std::mutex> lock(_impl->mutex);
     auto it = _impl->entities.find(id);
@@ -124,6 +130,7 @@ VectorSourceResult EntityManager::addVectorSource(const VectorSource& source) {
                                                source.text, source.defaults);
     result.errors   = std::move(loaded.errors);
     result.warnings = std::move(loaded.warnings);
+    result.clock    = loaded.clock;
 
     std::lock_guard<std::mutex> lock(_impl->mutex);
     std::string layer = source.layerId;

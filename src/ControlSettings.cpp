@@ -62,6 +62,16 @@ std::vector<InputBinding> defaultBindings(ControlAction action) {
             return {B::key(Key::Num3)};
         case ControlAction::QualityUltra:
             return {B::key(Key::Num4)};
+        case ControlAction::ClockTogglePlay:
+            return {B::key(Key::Space)};
+        case ControlAction::ClockFaster:
+            return {B::key(Key::Period)};
+        case ControlAction::ClockSlower:
+            return {B::key(Key::Comma)};
+        case ControlAction::ClockReverse:
+            return {B::key(Key::Backslash)};
+        case ControlAction::ToggleTracking:
+            return {B::key(Key::T)};
         case ControlAction::Quit:
             return {B::key(Key::Escape)};
         case ControlAction::Count:
@@ -192,6 +202,11 @@ const char* actionName(ControlAction action) noexcept {
         case ControlAction::QualityMedium: return "QualityMedium";
         case ControlAction::QualityHigh: return "QualityHigh";
         case ControlAction::QualityUltra: return "QualityUltra";
+        case ControlAction::ClockTogglePlay: return "ClockTogglePlay";
+        case ControlAction::ClockFaster: return "ClockFaster";
+        case ControlAction::ClockSlower: return "ClockSlower";
+        case ControlAction::ClockReverse: return "ClockReverse";
+        case ControlAction::ToggleTracking: return "ToggleTracking";
         case ControlAction::Quit: return "Quit";
         case ControlAction::Count: break;
     }

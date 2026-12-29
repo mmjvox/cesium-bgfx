@@ -7,6 +7,7 @@
 
 #include <charconv>
 #include <cmath>
+#include <optional>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -62,6 +63,16 @@ void printUsage(const char* argv0) {
         "  --model <file.glb>          Place a glTF model at the camera target (see --model-scale)\n"
         "  --model-scale <s>           Scale of --model (default: 1)\n"
         "  --font <file.ttf>           Font for labels (default: a system font)\n"
+        "Time-dynamic data (try tests/data/aircraft.czml or satellite.czml; a CZML clock starts the simulation):\n"
+        "  --time <iso8601>            Set the simulation time, e.g. 2024-06-01T18:10:00Z\n"
+        "  --multiplier <x>            Simulation seconds per real second (negative = backwards, 0 = paused)\n"
+        "  --paused                    Start with the clock stopped\n"
+        "  --sun-from-clock            Light the globe from the Sun's position at the simulation time\n"
+        "  --track <entity-id>         Camera follows this entity (its id in the file, e.g. 'aircraft')\n"
+        "  --exhaust                   Attach an exhaust / smoke trail particle system to the tracked entity\n"
+        "                              (default: the first time-dynamic entity)\n"
+        "  --smoke                     A static smoke plume (particle system) at the camera target\n"
+        "  Space = play / pause, . and , = faster / slower, \\ = reverse, T = follow the last picked entity.\n"
         "  Click an object with the pick button to print its id and properties.\n"
         "Other:\n"
         "  --screenshot <file.png>     Save a PNG once visible tiles finish loading, then exit\n"
@@ -79,6 +90,14 @@ struct VectorArgs {
     bool cameraGiven = false;
     std::string model;
     double modelScale = 1.0;
+    // Time-dynamic simulation
+    std::string time;
+    std::optional<double> multiplier;
+    bool paused = false;
+    bool sunFromClock = false;
+    std::string track;
+    bool exhaust = false;
+    bool smoke = false;
 };
 
 // Whole-string numeric parsing: rejects trailing junk, overflow, inf and nan.
@@ -205,6 +224,22 @@ ParseResult parseArgs(int argc, char** argv, cesium_bgfx::GlobeViewerConfig& con
             vector.clamp = true;
             continue;
         }
+        if (arg == "--paused") {
+            vector.paused = true;
+            continue;
+        }
+        if (arg == "--sun-from-clock") {
+            config.lighting.sunFromClock = true;
+            continue;
+        }
+        if (arg == "--exhaust") {
+            vector.exhaust = true;
+            continue;
+        }
+        if (arg == "--smoke") {
+            vector.smoke = true;
+            continue;
+        }
         if (arg == "--no-aniso") {
             quality.anisotropicFiltering = false;
             quality.autoDetect = false;
@@ -250,6 +285,14 @@ ParseResult parseArgs(int argc, char** argv, cesium_bgfx::GlobeViewerConfig& con
             vector.model = value;
         } else if (arg == "--model-scale") {
             ok = parseNumber(value, vector.modelScale) && vector.modelScale > 0.0;
+        } else if (arg == "--time") {
+            vector.time = value;
+        } else if (arg == "--multiplier") {
+            double m = 0.0;
+            ok = parseNumber(value, m);
+            vector.multiplier = m;
+        } else if (arg == "--track") {
+            vector.track = value;
         } else if (arg == "--font") {
             config.vector.fontPath = value;
         } else if (arg == "--lon") {
@@ -391,7 +434,99 @@ bool loadVectorData(cesium_bgfx::GlobeViewer& viewer, cesium_bgfx::GlobeViewerCo
         ++total;
     }
 
-    if (!args.cameraGiven && total > 0) {
+    // ---- Time-dynamic simulation: clock, tracked entity, particle systems ----------------
+    const auto resolveId = [&](const std::string& wanted) -> EntityId {
+        for (const EntityId& id : viewer.entities().entityIds()) {
+            if (id == wanted || (id.size() > wanted.size() && id.compare(id.size() - wanted.size(), wanted.size(), wanted) == 0 &&
+                                 id[id.size() - wanted.size() - 1] == '/')) {
+                return id;
+            }
+        }
+        return {};
+    };
+    if (!args.time.empty()) {
+        const auto time = JulianDate::parseIso8601(args.time);
+        if (!time) {
+            std::fprintf(stderr, "--time: '%s' is not an ISO 8601 date\n", args.time.c_str());
+            return false;
+        }
+        viewer.setCurrentTime(*time);
+    }
+    if (args.multiplier) {
+        viewer.setClockMultiplier(*args.multiplier);
+    }
+    if (args.paused) {
+        viewer.setShouldAnimate(false);
+    } else if (!args.time.empty() || args.multiplier) {
+        viewer.setShouldAnimate(true);
+    }
+    EntityId tracked;
+    if (!args.track.empty()) {
+        tracked = resolveId(args.track);
+        if (tracked.empty()) {
+            std::fprintf(stderr, "--track: no entity '%s'\n", args.track.c_str());
+            return false;
+        }
+        viewer.setTrackedEntity(tracked);
+    }
+    if (args.exhaust) {
+        EntityId target = tracked;
+        for (const auto& item : viewer.entities().snapshot()) {
+            if (target.empty() && item.entity->positionProperty) {
+                target = item.id;
+            }
+        }
+        if (target.empty()) {
+            std::fprintf(stderr, "--exhaust: no time-dynamic entity to attach to\n");
+            return false;
+        }
+        // Grey smoke that rises a little, thins out and is left behind as the entity flies on.
+        viewer.entities().updateEntity(target, [](Entity& e) {
+            ParticleSystemGraphics smoke;
+            smoke.emissionRate        = 120.0;
+            smoke.lifetimeMinSeconds  = 3.0;
+            smoke.lifetimeMaxSeconds  = 6.0;
+            smoke.startColor          = Color(0.9f, 0.9f, 0.9f, 0.55f);
+            smoke.endColor            = Color(0.5f, 0.5f, 0.55f, 0.0f);
+            smoke.startSizeMeters     = 8.0f;
+            smoke.endSizeMeters       = 90.0f;
+            smoke.speedMinMetersPerSecond = 0.5;
+            smoke.speedMaxMetersPerSecond = 4.0;
+            smoke.coneHalfAngleDeg    = 25.0;
+            smoke.gravity             = {0.0, 0.0, 0.4};
+            smoke.wind                = {4.0, 0.0, 0.0};
+            smoke.emitterHalfExtent   = {3.0, 3.0, 1.0};
+            e.particleSystem          = smoke;
+        });
+        std::printf("Exhaust particles attached to '%s'\n", target.c_str());
+    }
+    if (args.smoke) {
+        Entity e;
+        e.id   = "smoke";
+        e.name = "Smoke plume";
+        e.position.value = {config.camera.longitudeDeg, config.camera.latitudeDeg, 0.0};
+        ParticleSystemGraphics smoke;
+        smoke.emissionRate        = 60.0;
+        smoke.lifetimeMinSeconds  = 6.0;
+        smoke.lifetimeMaxSeconds  = 12.0;
+        smoke.startColor          = Color(0.25f, 0.25f, 0.27f, 0.7f);
+        smoke.endColor            = Color(0.6f, 0.6f, 0.62f, 0.0f);
+        smoke.startSizeMeters     = 12.0f;
+        smoke.endSizeMeters       = 160.0f;
+        smoke.speedMinMetersPerSecond = 6.0;
+        smoke.speedMaxMetersPerSecond = 14.0;
+        smoke.coneHalfAngleDeg    = 12.0;
+        smoke.gravity             = {0.0, 0.0, 0.5};
+        smoke.wind                = {6.0, 1.0, 0.0};
+        smoke.timeSource          = ParticleTimeSource::Wall; // keeps burning while the clock is paused
+        smoke.heightMode          = args.clamp ? HeightMode::ClampToGround : HeightMode::Absolute;
+        e.particleSystem          = smoke;
+        viewer.addEntity(std::move(e));
+        ++total;
+    }
+
+    // (An explicit camera pose would let go of a tracked entity, so tracking skips the framing.)
+    if (!args.cameraGiven && tracked.empty() && total > 0) {
         for (const auto& item : viewer.entities().snapshot()) {
             const Entity& e = *item.entity;
             if (e.billboard || e.label || e.model) {

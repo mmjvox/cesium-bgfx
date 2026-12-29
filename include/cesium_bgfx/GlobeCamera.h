@@ -93,6 +93,21 @@ public:
     // Arguments are angles (radians of arc on the globe).
     void panGround(double right, double forward);
 
+    // --- Tracking a moving point ---------------------------------------------
+    // While tracking, the look-at point follows `updateTracking`'s target and
+    // the camera keeps its orbit (distance, heading, pitch) in the target's
+    // local East-North-Up frame, so it travels with the target and turns with
+    // the curvature of the Earth. Orbiting and zooming stay available but act
+    // on the target itself; panning, spinning the globe and looking about are
+    // disabled (looking about orbits instead).
+    //
+    // beginTracking() flies the camera over to the target in `flightSeconds`
+    // (0: jump); keep calling updateTracking() every frame, before update().
+    void beginTracking(const glm::dvec3& targetEcef, double flightSeconds);
+    void updateTracking(const glm::dvec3& targetEcef);
+    void endTracking() noexcept { _tracking = false; }
+    bool isTracking() const noexcept { return _tracking; }
+
     // --- Animation ----------------------------------------------------------
     // Smoothly moves to `view`; 0 seconds jumps. Any new flyTo replaces it.
     void flyTo(const View& view, double durationSeconds);
@@ -208,6 +223,7 @@ private:
         double elapsed = 0.0;
     };
     std::optional<Flight> _flight;
+    bool _tracking = false;
 };
 
 } // namespace cesium_bgfx

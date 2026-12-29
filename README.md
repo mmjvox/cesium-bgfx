@@ -12,6 +12,10 @@ with [bgfx](https://github.com/bkaradzic/bgfx).
 - On-screen data attribution
 - Vector data and entities: polylines, polygons, billboards, SDF text labels and
   glTF models, draped onto terrain / 3D Tiles; GeoJSON, KML and CZML loaders
+- Time-dynamic simulation: a leap-second-aware `JulianDate`, a simulation
+  `Clock`, sampled positions (linear / Lagrange / Hermite), time-dynamic CZML,
+  paths, a camera that tracks an entity, GPU particle systems and a Sun that
+  follows the clock
 
 ## Build
 
@@ -227,9 +231,8 @@ viewer.setPickCallback([](const cesium_bgfx::PickResult& pick) {
 - **Picking**: the Pick action tests entities first (billboards and labels, then
   lines and models, then polygons), unless terrain or buildings are in front.
   `EntityPicker` does the same without a GPU.
-- **CZML**: sampled `position` (`cartographicDegrees` with `epoch`) is parsed
-  into `Entity::position.samples` with the interpolation settings, ready for a
-  clock; for now entities sit at the first sample.
+- **CZML**: see [Time-dynamic simulation](#time-dynamic-simulation-4d) for the
+  clock, sampled positions, orientation, availability and paths.
 
 Try it with the viewer (`tests/data` has one sample of each format):
 
@@ -238,6 +241,91 @@ Try it with the viewer (`tests/data` has one sample of each format):
 ./build/cesium-bgfx-viewer --kml tests/data/sample.kml --czml tests/data/sample.czml
 ./build/cesium-bgfx-viewer --model ship.glb --model-scale 5 --lon 4.9 --lat 52.37
 ```
+
+## Time-dynamic simulation (4D)
+
+`GlobeViewer` owns a simulation `Clock`; everything that changes with time
+reads it once per frame.
+
+```cpp
+using namespace cesium_bgfx;
+
+viewer.addVectorSource({.format = VectorFormat::Czml, .path = "tests/data/aircraft.czml", .layerId = "flights"});
+// ^ a CZML "document" clock (interval, currentTime, multiplier, range) is applied
+//   and starts the clock; VectorSource::applyClock = false leaves the clock alone.
+
+viewer.setCurrentTime(*JulianDate::parseIso8601("2024-06-01T18:10:00Z"));
+viewer.setClockMultiplier(60.0);          // 60 simulation seconds per real second; < 0 rewinds; 0 pauses
+viewer.setClockRange(ClockRange::LoopStop); // Unbounded, Clamped (stop at the ends) or LoopStop (wrap)
+viewer.setShouldAnimate(true);
+viewer.setTrackedEntity("flights/aircraft"); // the camera follows it; orbit and zoom still work
+
+LightingSettings lighting = viewer.config().lighting;
+lighting.sunFromClock = true;             // sky and tile lighting follow the Sun at the clock's time
+viewer.setLighting(lighting);
+```
+
+All the clock setters and `setTrackedEntity()` work from any thread and take
+effect at once (`Clock` has its own mutex; the render thread ticks it once per
+frame, ignoring stalls over half a second).
+
+- **`JulianDate`**: a whole Julian day number plus seconds of day in `double`
+  on the continuous TAI scale, so differences are true elapsed time (leap
+  seconds 1972-2017 included) and microseconds survive in any epoch. ISO 8601
+  parsing (zones, ordinal dates, `:60` leap seconds), Gregorian / Unix
+  conversion and arithmetic. `TimeInterval` / `TimeIntervalCollection` give
+  availability.
+- **`SampledProperty<T>`** (any `double`-like or `glm::dvec*` value),
+  **`SampledPositionProperty`** (ECEF or cartographic space, with the
+  antimeridian handled), **`SampledQuaternionProperty`** (slerp) and
+  **`VelocityOrientationProperty`** (heading and pitch from the direction of
+  travel): `Linear`, `Lagrange` (degree up to 15) and `Hermite` (uses sample
+  velocities, e.g. CZML `cartesianVelocity`, or estimates them) interpolation,
+  `None` / `Hold` / `Extrapolate` before and after the data (with a maximum
+  duration) and availability intervals. Evaluation is allocation-free. With
+  60 s samples of a 400 km orbit the midpoint error is about 4 km linear,
+  3 m Lagrange-3, 3 mm Lagrange-5, and 0.4 m Hermite-3 with velocities
+  (`time-dynamic-test` measures this).
+- **CZML**: `document.clock`, `availability` (string or array), `position`
+  (`cartographicDegrees` / `cartographicRadians` / `cartesian` /
+  `cartesianVelocity`; times from `epoch` or ISO strings; interpolation and
+  extrapolation settings; several intervals merge), `orientation`
+  (`unitQuaternion`, `velocityReference`) and `path` (`leadTime`, `trailTime`,
+  `width`, `resolution`, solid or glow material). A sampled position becomes
+  `Entity::positionProperty`; the rest map to `Entity::availabilityIntervals`,
+  `orientation` and `path`. The same fields can be set from code.
+- **Paths**: `PathGraphics` draws the entity's track from `trailTime` ago to
+  `leadTime` ahead as a screen-width polyline rebuilt every frame in a transient
+  vertex buffer (no persistent GPU resources). The points sit on a grid fixed to
+  the data, so the path does not shimmer as time passes; `fadeTrail` fades the
+  old end.
+- **Tracked entity camera**: `setTrackedEntity()` flies over to the entity and
+  then keeps the camera's distance, heading and pitch in the entity's local
+  East-North-Up frame as it moves. Orbit / tilt and zoom act on the entity;
+  pan and spin are off. An empty id or `setCameraView()` lets go.
+- **Particle systems**: `ParticleSystemGraphics` on an entity (static or
+  time-dynamic) or at a fixed WGS84 position (an entity with only a position and
+  a particle system). Emission rate, lifetime range, start / end colour and
+  size, speed, emission cone, gravity, wind, spawn box, alpha or additive
+  blending. They are simulated entirely in the vertex shader: each particle's
+  state is a closed-form function of its age, so only about a dozen uniforms
+  change per frame and one draw call renders up to 8192 camera-facing soft
+  discs. Particles follow the clock (pause freezes them, a negative multiplier
+  runs them backwards) or real time (`ParticleTimeSource::Wall`), and are left
+  behind by a moving emitter.
+- **Sun**: `sunDirectionEcef(JulianDate)` (about 0.01 degrees) is used for the sky and
+  the tile lighting when `LightingSettings::sunFromClock` is on.
+
+Try it (`CESIUM_ION_TOKEN` for the imagery, or `--url` for another tileset):
+
+```sh
+./build/cesium-bgfx-viewer --czml tests/data/aircraft.czml --track aircraft --exhaust --sun-from-clock
+./build/cesium-bgfx-viewer --czml tests/data/satellite.czml --dist 20000000 --pitch -90 --lon -30
+./build/cesium-bgfx-viewer --smoke --lon -122.4194 --lat 37.7749 --dist 600 --pitch -8
+```
+
+`Space` pauses, `.` / `,` change the speed, `\` reverses time, `T` follows the
+last picked entity.
 
 ## Run the test viewer
 
@@ -279,6 +367,8 @@ The defaults follow CesiumJS (`ScreenSpaceCameraController`):
 | `WASD` / arrows, `Q` `E` | Pan, zoom out / in (extra) |
 | Left click, tap, `P` | Pick |
 | `[` `]` / `-` `=` | Sun azimuth / elevation |
+| `Space`, `.` `,`, `\` | Clock: play / pause, faster / slower, reverse |
+| `T` | Follow the last picked entity (again to let go) |
 | `F` `V` `C`, `0`-`4` | Fullscreen, vsync, disk cache, quality preset |
 | `Esc` | Quit |
 
@@ -353,7 +443,15 @@ on its own, from any windowing system, through its `on*()` event functions
   extrusion; billboard images are read from files or `data:` URIs only (no
   HTTP); models are read synchronously on the render thread and external
   `.bin` / image files next to a `.gltf` are not resolved; KML `Folder`
-  visibility and CZML `orientation` are not applied.
+  visibility is not applied.
+- Time-dynamic entities: heights of a sampled position are absolute (the
+  height mode is not applied to a moving entity, so it is not draped); CZML
+  `INERTIAL` position frames are read as fixed; a `velocityReference` to another
+  entity uses the entity's own path; the CZML `clock.step` and time-varying
+  styling (colour, width, show over time) are not applied. A moving emitter
+  leaves its particles behind assuming it flew straight over their lifetime.
+  Particles are not picked, not sorted and use a soft disc rather than an image.
+  The leap second table ends at 2017 (TAI-UTC 37 s).
 - Each material texture honours its own `texCoord`, but a primitive carries only
   two distinct UV sets for its material textures (a third shares the first slot,
   with a warning). `KHR_texture_transform` is not applied.

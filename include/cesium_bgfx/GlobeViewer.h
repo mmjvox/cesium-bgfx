@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cesium_bgfx/Clock.h>
 #include <cesium_bgfx/EntityManager.h>
 #include <cesium_bgfx/GlobeViewerConfig.h>
 #include <cesium_bgfx/TilePicker.h>
@@ -125,6 +126,39 @@ public:
     VectorSourceResult addVectorSource(const VectorSource& source);
     size_t removeVectorSource(const std::string& layerId);
     bool setVectorSourceVisible(const std::string& layerId, bool visible);
+
+    // --- Simulation clock (time-dynamic data) -----------------------------------
+    // The clock drives everything that changes with time: entities with
+    // sampled positions (CZML), their orientation, availability, paths and
+    // particle systems, and, with LightingSettings::sunFromClock, the Sun. It
+    // starts paused at J2000; loading CZML with a clock sets and starts it (see
+    // VectorSource::applyClock). The render thread advances it once per frame
+    // by (real elapsed time) x multiplier, honouring the range.
+    //
+    // All of these may be called from any thread, at any time, and take effect
+    // at once (the clock is internally synchronised; the frame in progress
+    // keeps the time it started with).
+    Clock& clock() noexcept;
+    ClockSettings clockSettings() const;
+    void setClockSettings(const ClockSettings& settings);
+    JulianDate currentTime() const;
+    void setCurrentTime(const JulianDate& time);
+    // Simulation seconds per real second: > 0 forward, < 0 backward, 0 paused.
+    void setClockMultiplier(double multiplier);
+    void setClockRange(ClockRange range);
+    void setShouldAnimate(bool animate);
+
+    // --- Tracking -------------------------------------------------------------
+    // Makes the camera follow an entity: it flies over to it, then stays on it
+    // as it moves (also when it is time-dynamic), keeping its distance, heading
+    // and pitch in the entity's local East-North-Up frame. Orbiting (tilt /
+    // look drags) and zooming still work around the entity; panning and
+    // spinning are off. An empty id or setCameraView() lets go.
+    // The id is the one of the entity in the manager (for a loaded file
+    // "<layerId>/<id>"). Works before the entity exists or while it is not
+    // available (the camera waits). Any thread.
+    void setTrackedEntity(const EntityId& id);
+    EntityId trackedEntity() const;
 
     // --- Picking -------------------------------------------------------------
     // The result of the last Pick action (a click, by default). Any thread.

@@ -141,7 +141,7 @@ void GlobeCamera::setPose(const glm::dvec3& targetPos, const glm::dvec3& forward
 }
 
 void GlobeCamera::rotateAboutGlobe(const glm::dvec3& axis, double angleRad) {
-    if (angleRad == 0.0 || glm::dot(axis, axis) < 1e-12) {
+    if (_tracking || angleRad == 0.0 || glm::dot(axis, axis) < 1e-12) {
         return;
     }
     const glm::dquat rotation = glm::angleAxis(angleRad, glm::normalize(axis));
@@ -184,10 +184,15 @@ void GlobeCamera::rotateView(
 }
 
 void GlobeCamera::orbit(const std::optional<glm::dvec3>& pivot, double deltaHeadingRad, double deltaPitchRad) {
-    rotateView(pivot.value_or(targetEcef()), deltaHeadingRad, deltaPitchRad, kMaxTiltPitchRad);
+    // A tracked target is the only thing to orbit.
+    rotateView(_tracking ? targetEcef() : pivot.value_or(targetEcef()), deltaHeadingRad, deltaPitchRad, kMaxTiltPitchRad);
 }
 
 void GlobeCamera::look(double deltaHeadingRad, double deltaPitchRad) {
+    if (_tracking) {
+        rotateView(targetEcef(), deltaHeadingRad, deltaPitchRad, kMaxTiltPitchRad);
+        return;
+    }
     rotateView(_positionEcef, deltaHeadingRad, deltaPitchRad, kMaxPitchRad);
 }
 
@@ -199,7 +204,7 @@ void GlobeCamera::zoom(const std::optional<glm::dvec3>& toward, double factor) {
     double fraction = 1.0 - std::clamp(distance * factor, _limits.minDistanceMeters, _limits.maxDistanceMeters) / distance;
 
     glm::dvec3 position = _positionEcef;
-    if (toward) {
+    if (toward && !_tracking) {
         const glm::dvec3 toPoint = *toward - position;
         const double length = glm::length(toPoint);
         if (length > 1e-6) {
@@ -217,6 +222,9 @@ void GlobeCamera::zoom(const std::optional<glm::dvec3>& toward, double factor) {
 }
 
 void GlobeCamera::panGround(double right, double forward) {
+    if (_tracking) {
+        return;
+    }
     moveTarget(right, forward);
     recomputePose();
 }
@@ -264,6 +272,40 @@ void GlobeCamera::update(double deltaTimeSeconds) {
         }
     }
     applyCollision();
+}
+
+void GlobeCamera::beginTracking(const glm::dvec3& targetEcef, double flightSeconds) {
+    const auto carto = CesiumGeospatial::Ellipsoid::WGS84.cartesianToCartographic(targetEcef);
+    if (!carto) {
+        return;
+    }
+    _tracking = true;
+    View view = getView();
+    view.longitudeDeg = carto->longitude / kDegToRad;
+    view.latitudeDeg = carto->latitude / kDegToRad;
+    view.targetHeightMeters = carto->height;
+    flyTo(view, flightSeconds);
+}
+
+void GlobeCamera::updateTracking(const glm::dvec3& targetEcef) {
+    if (!_tracking) {
+        return;
+    }
+    const auto carto = CesiumGeospatial::Ellipsoid::WGS84.cartesianToCartographic(targetEcef);
+    if (!carto) {
+        return;
+    }
+    if (_flight) {
+        // Still arriving: aim the flight at where the target is now.
+        _flight->to.longitudeDeg = carto->longitude / kDegToRad;
+        _flight->to.latitudeDeg = carto->latitude / kDegToRad;
+        _flight->to.targetHeightMeters = carto->height;
+        return;
+    }
+    _targetLonRad = wrapLongitude(carto->longitude);
+    _targetLatRad = std::clamp(carto->latitude, -kMaxLatRad, kMaxLatRad);
+    _targetHeight = carto->height;
+    recomputePose();
 }
 
 void GlobeCamera::translate(const glm::dvec3& deltaEcef) {

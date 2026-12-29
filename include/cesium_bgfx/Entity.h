@@ -1,10 +1,13 @@
 #pragma once
 
 #include <cesium_bgfx/Export.h>
+#include <cesium_bgfx/JulianDate.h>
 
 #include <glm/vec2.hpp>
+#include <glm/vec3.hpp>
 #include <glm/vec4.hpp>
 
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -16,6 +19,9 @@ namespace cesium_bgfx {
 // GPU resources on its render thread; see EntityManager and GlobeViewer.
 
 using EntityId = std::string;
+
+class SampledPositionProperty;
+class SampledQuaternionProperty;
 
 // Geodetic position on WGS84: degrees and metres.
 struct LonLatHeight {
@@ -160,20 +166,117 @@ struct ModelGraphics {
     HeightMode heightMode = HeightMode::Absolute;
 };
 
+// A trail drawn behind (and optionally ahead of) an entity with a time-dynamic
+// position: the entity's path from `trailTime` ago to `leadTime` from now,
+// redrawn as the clock advances.
+struct PathGraphics {
+    bool show = true;
+    std::optional<double> leadTimeSeconds;  // nothing: up to the last sample
+    std::optional<double> trailTimeSeconds; // nothing: from the first sample
+    // Spacing of the points of the polyline (seconds). It is raised if the
+    // path would otherwise need more than a few thousand segments.
+    double resolutionSeconds = 60.0;
+    Color color{1.0f, 1.0f, 1.0f, 1.0f};
+    float widthPixels = 2.0f;
+    LineStyle style = LineStyle::Solid; // Solid or Glow
+    float glowPower = 1.0f;
+    // The far end of the trail fades out.
+    bool fadeTrail = false;
+};
+
+// How a model is oriented over time (CZML "orientation"). Without it, the
+// fixed heading / pitch / roll of ModelGraphics apply.
+struct OrientationGraphics {
+    enum class Source {
+        // Face along the direction of travel (heading and pitch from the
+        // velocity of the entity's position).
+        VelocityReference,
+        // A time-tagged unit quaternion (body frame to Earth-fixed).
+        Sampled,
+    };
+    Source source = Source::VelocityReference;
+    std::shared_ptr<const SampledQuaternionProperty> sampled;
+};
+
+enum class ParticleBlend { Alpha, Additive };
+enum class ParticleTimeSource {
+    Simulation, // follows the clock: pausing freezes, reversing runs backwards
+    Wall,       // always real time (an effect that keeps running while paused)
+};
+
+// A particle emitter for smoke, exhaust, fire, rain and the like. Particles are
+// simulated entirely on the GPU: each one's position follows in closed form
+// from its age, so nothing is uploaded per frame, the pool never allocates, and
+// scrubbing the clock just works. Particles are camera-facing, alpha-blended
+// soft discs with no depth writes.
+//
+// The emitter sits at the entity's position (static or time-dynamic) plus
+// `offset`; all vectors are in the local East-North-Up frame at the emitter.
+struct ParticleSystemGraphics {
+    bool show = true;
+    double emissionRate = 30.0; // particles per second
+    double lifetimeMinSeconds = 2.0;
+    double lifetimeMaxSeconds = 4.0;
+    // Pool size cap (at most 8192). The pool needed is rate * maxLifetime; if
+    // that is more than this, the oldest particles die early.
+    int maxParticles = 4096;
+
+    Color startColor{1.0f, 1.0f, 1.0f, 0.8f};
+    Color endColor{1.0f, 1.0f, 1.0f, 0.0f};
+    // Diameter in metres at birth and at death.
+    float startSizeMeters = 1.0f;
+    float endSizeMeters = 4.0f;
+    // 0 = hard-edged disc, 1 = fully soft.
+    float softness = 0.6f;
+
+    double speedMinMetersPerSecond = 1.0;
+    double speedMaxMetersPerSecond = 3.0;
+    // Particles leave inside a cone around `direction`.
+    double coneHalfAngleDeg = 15.0;
+    glm::dvec3 direction{0.0, 0.0, 1.0}; // east, north, up
+    glm::dvec3 gravity{0.0, 0.0, 0.0};   // m/s^2; negative up = falls, positive = rises
+    glm::dvec3 wind{0.0, 0.0, 0.0};      // m/s drift
+    glm::dvec3 emitterHalfExtent{0.0, 0.0, 0.0}; // particles start somewhere in this box
+    glm::dvec3 offset{0.0, 0.0, 0.0};            // emitter relative to the entity
+    // Particles stay where they were emitted instead of travelling with a
+    // moving emitter (a plume behind an aircraft).
+    bool leaveTrail = true;
+
+    ParticleBlend blend = ParticleBlend::Alpha;
+    ParticleTimeSource timeSource = ParticleTimeSource::Simulation;
+    // When the emitter starts. Default: the start of the entity's availability,
+    // else it has been running forever.
+    std::optional<JulianDate> startTime;
+    // Static entities only: how the entity's height is interpreted.
+    HeightMode heightMode = HeightMode::Absolute;
+    uint32_t seed = 1;
+};
+
 struct Entity {
     EntityId id;                 // empty: assigned by EntityManager::addEntity
     std::string name;
     std::string description;
     std::string layer;           // vector source this entity came from, or empty
     std::string parent;          // enclosing folder / entity id, or empty (KML Folder, CZML parent)
-    std::string availability;    // CZML interval string; informational until a clock exists
+    std::string availability;    // CZML interval string as written (see availabilityIntervals)
     bool show = true;
     // Key / value pairs returned by picking (GeoJSON properties, KML
     // ExtendedData, ...).
     std::vector<std::pair<std::string, std::string>> properties;
 
+    // The entity exists only inside these intervals (empty: always). Set from
+    // CZML "availability".
+    TimeIntervalCollection availabilityIntervals;
+
     // Anchor for billboard, label and model.
     Property<LonLatHeight> position;
+    // A time-dynamic position (CZML position with samples). When set it
+    // replaces `position.value` while the clock runs; `position.value` is its
+    // first sample. Heights are absolute.
+    std::shared_ptr<const SampledPositionProperty> positionProperty;
+    std::optional<OrientationGraphics> orientation;
+    std::optional<PathGraphics> path;
+    std::optional<ParticleSystemGraphics> particleSystem;
 
     std::optional<PolylineGraphics> polyline;
     std::optional<PolygonGraphics> polygon;

@@ -131,6 +131,15 @@ enum class ControlAction : uint8_t {
     QualityHigh,
     QualityUltra,
 
+    // Simulation clock (Key bindings, one-shots).
+    ClockTogglePlay, // pause / resume the clock
+    ClockFaster,     // double the multiplier (from 1x when paused or at 0)
+    ClockSlower,     // halve the multiplier
+    ClockReverse,    // flip the direction of time
+    // Camera follows the entity under the cursor / the last picked one; again
+    // to let go.
+    ToggleTracking,
+
     Quit,
 
     Count
