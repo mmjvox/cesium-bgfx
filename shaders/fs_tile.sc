@@ -1,6 +1,7 @@
-$input v_worldPos, v_normal, v_tangent, v_texcoord0, v_overlayUv, v_color0, v_uvSet1
+$input v_worldPos, v_normal, v_tangent, v_texcoord0, v_overlayUv, v_overlayUv2, v_color0, v_uvSet1, v_styleColor
 
 #include <bgfx_shader.sh>
+#include "clipping.sh"
 
 SAMPLER2D(s_texColor, 0);
 SAMPLER2D(s_texMetallicRoughness, 1);
@@ -9,6 +10,8 @@ SAMPLER2D(s_texEmissive, 3);
 SAMPLER2D(s_texOverlay0, 4);
 SAMPLER2D(s_texOverlay1, 5);
 SAMPLER2D(s_texOcclusion, 6);
+SAMPLER2D(s_texOverlay2, 7);
+SAMPLER2D(s_texOverlay3, 8);
 
 uniform vec4 u_baseColorFactor;
 uniform vec4 u_pbrFactors;         // x = metallic, y = roughness, z = normalScale, w = normal map mode (0 = none, 1 = vertex tangents, 2 = screen-space derivative frame)
@@ -16,9 +19,13 @@ uniform vec4 u_emissiveFactor;     // xyz = emissive factor, w = unused
 uniform vec4 u_materialFlags;      // x = alphaCutoff (<0 = no mask), y = unlit (>0.5), z = blend (>0.5)
 uniform vec4 u_sunDirIntensity;    // xyz = world/ECEF-relative normalized sun dir, w = sun intensity
 uniform vec4 u_sunColorAmbient;    // xyz = sun color, w = hemispheric ambient strength
-uniform vec4 u_overlay0Transform;  // xy = translation, zw = scale
-uniform vec4 u_overlay1Transform;  // xy = translation, zw = scale
-uniform vec4 u_overlayFlags;       // x = overlay0 alpha (0=off), y = overlay1 alpha (0=off), z = camAltitude, w = fogDensity
+// Imagery layers, bottom to top. A layer's texture coordinates are one of four sets.
+uniform vec4 u_ovTransform[4];     // xy = translation, zw = scale
+uniform vec4 u_ovParams0[4];       // x = alpha, y = brightness, z = contrast, w = hue (radians)
+uniform vec4 u_ovParams1[4];       // x = saturation, y = gamma, z = split (-1 left, 0 none, +1 right), w = 0 off, else 1 + texture coordinate set
+uniform vec4 u_splitParams;        // x = split position (0..1 of the view width)
+uniform vec4 u_overlayFlags;       // z = camAltitude, w = fogDensity
+uniform vec4 u_styleParams;        // x style active (> 0.5), y blend mode (0 highlight, 1 replace, 2 mix), z mix amount, w cell count
 uniform vec4 u_uvSets;            // which UV set (0 = TEXCOORD slot 0, 1 = slot 1) each texture uses: x base color, y metallic-roughness, z normal, w occlusion
 uniform vec4 u_uvSets2;           // x = emissive UV set, y = occlusion strength, z = hasOcclusion (>0.5)
 uniform vec4 u_cameraUp;           // xyz = camera/local up direction in ECEF, w = unused
@@ -79,6 +86,51 @@ vec2 overlayTexCoord(vec2 uv, vec4 transform)
 {
     vec2 st = uv * transform.zw + transform.xy;
     return vec2(st.x, 1.0 - st.y);
+}
+
+// Colour adjustments of an imagery layer, in display (sRGB) space as CesiumJS does.
+vec3 adjustImagery(vec3 rgb, vec4 p0, vec4 p1)
+{
+    rgb *= p0.y;                                        // brightness
+    rgb = (rgb - 0.5) * p0.z + 0.5;                     // contrast
+    if (abs(p0.w) > 1e-4)                               // hue rotation about the grey axis (YIQ)
+    {
+        float c = cos(p0.w);
+        float s = sin(p0.w);
+        vec3 yiq = vec3(dot(rgb, vec3(0.299, 0.587, 0.114)),
+                        dot(rgb, vec3(0.596, -0.274, -0.322)),
+                        dot(rgb, vec3(0.211, -0.523, 0.312)));
+        yiq.yz = vec2(c * yiq.y - s * yiq.z, s * yiq.y + c * yiq.z);
+        rgb = vec3(dot(yiq, vec3(1.0, 0.956, 0.621)),
+                   dot(yiq, vec3(1.0, -0.272, -0.647)),
+                   dot(yiq, vec3(1.0, -1.106, 1.703)));
+    }
+    float grey = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+    rgb = mix(vec3_splat(grey), rgb, p1.x);             // saturation
+    rgb = pow(max(rgb, vec3_splat(0.0)), vec3_splat(1.0 / max(p1.y, 1e-3))); // gamma
+    return clamp(rgb, 0.0, 1.0);
+}
+
+// 1 where the layer is drawn: everywhere, or on its side of the split divider.
+float splitMask(float direction, float fragX)
+{
+    if (abs(direction) < 0.5)
+    {
+        return 1.0;
+    }
+    float x = fragX / max(u_viewRect.z, 1.0);
+    return direction < 0.0 ? (x < u_splitParams.x ? 1.0 : 0.0) : (x >= u_splitParams.x ? 1.0 : 0.0);
+}
+
+vec2 pickOverlayUv(float set, vec4 uvA, vec4 uvB)
+{
+    return set < 0.5 ? uvA.xy : (set < 1.5 ? uvA.zw : (set < 2.5 ? uvB.xy : uvB.zw));
+}
+
+vec3 blendImagery(vec3 base, vec4 texel, int i, float fragX)
+{
+    float a = texel.a * u_ovParams0[i].x * splitMask(u_ovParams1[i].z, fragX);
+    return mix(base, srgbToLinear(adjustImagery(texel.rgb, u_ovParams0[i], u_ovParams1[i])), a);
 }
 
 vec3 fresnelSchlick(float cosTheta, vec3 F0)
@@ -147,6 +199,9 @@ void main()
     if (u_materialFlags.x >= 0.0 && baseColor.a < u_materialFlags.x) {
         discard;
     }
+    // Clipping planes / polygons: cut away, and tint a band along the cut.
+    float clipEdge = clipFragment(v_worldPos);
+
     float alpha = u_materialFlags.z > 0.5 ? baseColor.a : 1.0;
     float underground = 0.0;
     alpha *= globeAlpha(gl_FrontFacing, length(v_worldPos), underground);
@@ -154,24 +209,60 @@ void main()
         discard;
     }
 
-    // Drape Raster Overlays (converted to linear)
-    if (u_overlayFlags.x > 0.001) {
-        vec2 uv0 = overlayTexCoord(v_overlayUv.xy, u_overlay0Transform);
-        vec4 ov0 = texture2D(s_texOverlay0, uv0);
-        float a0 = ov0.a * u_overlayFlags.x;
-        baseColor.rgb = mix(baseColor.rgb, srgbToLinear(ov0.rgb), a0);
+    // Drape the imagery layers (converted to linear), bottom layer first. The
+    // texture reads are uniform per draw; only the blend depends on the pixel.
+    if (u_ovParams1[0].w > 0.5)
+    {
+        vec2 uv = overlayTexCoord(pickOverlayUv(u_ovParams1[0].w - 1.0, v_overlayUv, v_overlayUv2), u_ovTransform[0]);
+        baseColor.rgb = blendImagery(baseColor.rgb, texture2D(s_texOverlay0, uv), 0, gl_FragCoord.x);
     }
-    if (u_overlayFlags.y > 0.001) {
-        vec2 uv1 = overlayTexCoord(v_overlayUv.zw, u_overlay1Transform);
-        vec4 ov1 = texture2D(s_texOverlay1, uv1);
-        float a1 = ov1.a * u_overlayFlags.y;
-        baseColor.rgb = mix(baseColor.rgb, srgbToLinear(ov1.rgb), a1);
+    if (u_ovParams1[1].w > 0.5)
+    {
+        vec2 uv = overlayTexCoord(pickOverlayUv(u_ovParams1[1].w - 1.0, v_overlayUv, v_overlayUv2), u_ovTransform[1]);
+        baseColor.rgb = blendImagery(baseColor.rgb, texture2D(s_texOverlay1, uv), 1, gl_FragCoord.x);
+    }
+    if (u_ovParams1[2].w > 0.5)
+    {
+        vec2 uv = overlayTexCoord(pickOverlayUv(u_ovParams1[2].w - 1.0, v_overlayUv, v_overlayUv2), u_ovTransform[2]);
+        baseColor.rgb = blendImagery(baseColor.rgb, texture2D(s_texOverlay2, uv), 2, gl_FragCoord.x);
+    }
+    if (u_ovParams1[3].w > 0.5)
+    {
+        vec2 uv = overlayTexCoord(pickOverlayUv(u_ovParams1[3].w - 1.0, v_overlayUv, v_overlayUv2), u_ovTransform[3]);
+        baseColor.rgb = blendImagery(baseColor.rgb, texture2D(s_texOverlay3, uv), 3, gl_FragCoord.x);
+    }
+
+    // 3D Tiles style: colour and visibility of the feature (per-vertex lookup in the vertex shader).
+    if (u_styleParams.x > 0.5)
+    {
+        vec3 styleRgb = srgbToLinear(v_styleColor.rgb);
+        if (u_styleParams.y < 0.5)
+        {
+            baseColor.rgb *= styleRgb;
+            baseColor.a *= v_styleColor.a;
+        }
+        else if (u_styleParams.y < 1.5)
+        {
+            baseColor.rgb = styleRgb;
+            baseColor.a = v_styleColor.a;
+        }
+        else
+        {
+            baseColor.rgb = mix(baseColor.rgb, styleRgb, u_styleParams.z);
+            baseColor.a *= mix(1.0, v_styleColor.a, u_styleParams.z);
+        }
+        alpha *= v_styleColor.a;
+        if (v_styleColor.a < 0.003)
+        {
+            discard;
+        }
     }
 
     // KHR_materials_unlit (e.g. photogrammetry): lighting is already baked into
     // the texture, so only apply the aerial haze.
     if (u_materialFlags.y > 0.5) {
         vec3 unlitColor = linearToSrgb(applyHaze(baseColor.rgb, length(v_worldPos)));
+        unlitColor = mix(unlitColor, u_clipEdgeColor.rgb, clipEdge * u_clipEdgeColor.a);
         gl_FragColor = vec4(underground > 0.5 ? u_undergroundColor.rgb : unlitColor, alpha);
         return;
     }
@@ -250,6 +341,7 @@ void main()
 
     // Tone mapping & gamma correction
     color = linearToSrgb(acesToneMap(color));
+    color = mix(color, u_clipEdgeColor.rgb, clipEdge * u_clipEdgeColor.a);
     if (underground > 0.5) {
         color = u_undergroundColor.rgb;
     }

@@ -63,50 +63,45 @@ set(SHADER_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/shaders")
 set(SHADER_OUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 set(BGFX_SHADER_INCLUDE_DIR "${CMAKE_BINARY_DIR}/_deps/bgfx-src/src")
 
-# Helper function to compile a vertex + fragment shader pair for a given bgfx backend profile
-function(compile_bgfx_shader_pair PROFILE_NAME PLATFORM PROFILE_VS PROFILE_FS SHADER_BASE)
+# Helper: compiles one shader (VS_BASE/FS_BASE name the source, OUT_NAME the .bin)
+# for a given bgfx backend profile. Extra arguments are shaderc --define values.
+file(GLOB SHADER_HEADERS "${SHADER_SRC_DIR}/*.sh")
+function(compile_bgfx_shader_stage STAGE PROFILE_NAME PLATFORM PROFILE SRC_NAME OUT_NAME)
     set(OUT_DIR "${SHADER_OUT_DIR}/${PROFILE_NAME}")
     file(MAKE_DIRECTORY "${OUT_DIR}")
-
-    set(VS_IN  "${SHADER_SRC_DIR}/vs_${SHADER_BASE}.sc")
-    set(FS_IN  "${SHADER_SRC_DIR}/fs_${SHADER_BASE}.sc")
+    set(IN  "${SHADER_SRC_DIR}/${SRC_NAME}.sc")
+    set(OUT "${OUT_DIR}/${OUT_NAME}.bin")
     set(VARYING_DEF "${SHADER_SRC_DIR}/varying.def.sc")
-    set(VS_OUT "${OUT_DIR}/vs_${SHADER_BASE}.bin")
-    set(FS_OUT "${OUT_DIR}/fs_${SHADER_BASE}.bin")
-
+    set(DEFINE_ARGS "")
+    if(ARGN)
+        string(REPLACE ";" "\\;" DEFINES_JOINED "${ARGN}")
+        list(JOIN ARGN ";" DEFINES_LIST)
+        set(DEFINE_ARGS --define "${DEFINES_LIST}")
+    endif()
     add_custom_command(
-        OUTPUT "${VS_OUT}"
+        OUTPUT "${OUT}"
         COMMAND $<TARGET_FILE:shaderc>
-            -f "${VS_IN}"
-            -o "${VS_OUT}"
-            --type v
+            -f "${IN}"
+            -o "${OUT}"
+            --type ${STAGE}
             --platform ${PLATFORM}
-            --profile ${PROFILE_VS}
+            --profile ${PROFILE}
             --varyingdef "${VARYING_DEF}"
             -i "${BGFX_SHADER_INCLUDE_DIR}"
             -i "${SHADER_SRC_DIR}"
-        DEPENDS shaderc "${VS_IN}" "${VARYING_DEF}" "${SHADER_SRC_DIR}/scene_mode.sh"
-        COMMENT "Compiling vs_${SHADER_BASE}.sc (${PROFILE_NAME})"
+            ${DEFINE_ARGS}
+        DEPENDS shaderc "${IN}" "${VARYING_DEF}" ${SHADER_HEADERS}
+        COMMENT "Compiling ${OUT_NAME}.sc (${PROFILE_NAME})"
         VERBATIM
     )
+    set(ALL_SHADER_OUTPUTS ${ALL_SHADER_OUTPUTS} "${OUT}" PARENT_SCOPE)
+endfunction()
 
-    add_custom_command(
-        OUTPUT "${FS_OUT}"
-        COMMAND $<TARGET_FILE:shaderc>
-            -f "${FS_IN}"
-            -o "${FS_OUT}"
-            --type f
-            --platform ${PLATFORM}
-            --profile ${PROFILE_FS}
-            --varyingdef "${VARYING_DEF}"
-            -i "${BGFX_SHADER_INCLUDE_DIR}"
-            -i "${SHADER_SRC_DIR}"
-        DEPENDS shaderc "${FS_IN}" "${VARYING_DEF}" "${SHADER_SRC_DIR}/scene_mode.sh"
-        COMMENT "Compiling fs_${SHADER_BASE}.sc (${PROFILE_NAME})"
-        VERBATIM
-    )
-
-    set(ALL_SHADER_OUTPUTS ${ALL_SHADER_OUTPUTS} "${VS_OUT}" "${FS_OUT}" PARENT_SCOPE)
+# A vertex + fragment shader pair whose sources are vs_<BASE>.sc / fs_<BASE>.sc.
+function(compile_bgfx_shader_pair PROFILE_NAME PLATFORM PROFILE_VS PROFILE_FS SHADER_BASE)
+    compile_bgfx_shader_stage(v ${PROFILE_NAME} ${PLATFORM} ${PROFILE_VS} "vs_${SHADER_BASE}" "vs_${SHADER_BASE}")
+    compile_bgfx_shader_stage(f ${PROFILE_NAME} ${PLATFORM} ${PROFILE_FS} "fs_${SHADER_BASE}" "fs_${SHADER_BASE}")
+    set(ALL_SHADER_OUTPUTS ${ALL_SHADER_OUTPUTS} PARENT_SCOPE)
 endfunction()
 
 function(compile_bgfx_shader_profile PROFILE_NAME PLATFORM PROFILE_VS PROFILE_FS)
@@ -114,6 +109,13 @@ function(compile_bgfx_shader_profile PROFILE_NAME PLATFORM PROFILE_VS PROFILE_FS
     compile_bgfx_shader_pair(${PROFILE_NAME} ${PLATFORM} ${PROFILE_VS} ${PROFILE_FS} "sky")
     compile_bgfx_shader_pair(${PROFILE_NAME} ${PLATFORM} ${PROFILE_VS} ${PROFILE_FS} "vector")
     compile_bgfx_shader_pair(${PROFILE_NAME} ${PLATFORM} ${PROFILE_VS} ${PROFILE_FS} "particle")
+    # Point clouds: the same fragment shader with and without the eye-depth output of the EDL pass.
+    compile_bgfx_shader_pair(${PROFILE_NAME} ${PLATFORM} ${PROFILE_VS} ${PROFILE_FS} "points")
+    compile_bgfx_shader_stage(f ${PROFILE_NAME} ${PLATFORM} ${PROFILE_FS} "fs_points" "fs_points_edl" "POINTS_EDL=1")
+    # Post passes: eye-dome lighting composite and the imagery split divider.
+    compile_bgfx_shader_stage(v ${PROFILE_NAME} ${PLATFORM} ${PROFILE_VS} "vs_screen" "vs_screen")
+    compile_bgfx_shader_stage(f ${PROFILE_NAME} ${PLATFORM} ${PROFILE_FS} "fs_edl" "fs_edl")
+    compile_bgfx_shader_stage(f ${PROFILE_NAME} ${PLATFORM} ${PROFILE_FS} "fs_divider" "fs_divider")
     set(ALL_SHADER_OUTPUTS ${ALL_SHADER_OUTPUTS} PARENT_SCOPE)
 endfunction()
 
@@ -166,6 +168,10 @@ set(CESIUM_BGFX_SOURCES
     src/Clock.cpp
     src/SolarEphemeris.cpp
     src/SampledPositionProperty.cpp
+    src/Cesium3DTileStyle.cpp
+    src/Clipping.cpp
+    src/ImageryLayers.cpp
+    src/AdvancedRenderer.cpp
 )
 
 set(CESIUM_BGFX_PUBLIC_LIBS
@@ -347,6 +353,21 @@ if(CESIUM_BGFX_BUILD_TESTS)
         target_compile_options(scene-mode-gpu-test PRIVATE -Wall -Wextra)
     endif()
     add_test(NAME scene_mode_gpu COMMAND scene-mode-gpu-test ${CMAKE_CURRENT_BINARY_DIR})
+
+    # 3D Tiles styling language, clipping planes / polygons, imagery layers (no GPU).
+    add_executable(style-test tests/style_test.cpp)
+    target_link_libraries(style-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})
+    add_test(NAME style COMMAND style-test)
+
+    add_executable(clipping-test tests/clipping_test.cpp)
+    target_link_libraries(clipping-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})
+    add_test(NAME clipping COMMAND clipping-test)
+
+    # Advanced renderer (style lookup, clipping, point clouds, EDL, divider) on the no-op backend.
+    add_executable(advanced-gpu-test tests/advanced_gpu_test.cpp)
+    target_include_directories(advanced-gpu-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(advanced-gpu-test PRIVATE ${CESIUM_BGFX_TEST_TARGET} CesiumGltfReader)
+    add_test(NAME advanced_gpu COMMAND advanced-gpu-test ${CMAKE_CURRENT_BINARY_DIR})
 
     add_executable(auto-quality-test tests/auto_quality_test.cpp)
     target_link_libraries(auto-quality-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})

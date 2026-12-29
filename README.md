@@ -327,6 +327,43 @@ Try it (`CESIUM_ION_TOKEN` for the imagery, or `--url` for another tileset):
 `Space` pauses, `.` / `,` change the speed, `\` reverses time, `T` follows the
 last picked entity.
 
+## 3D Tiles styling, point clouds, clipping and imagery layers
+
+**Styling.** `viewer.setStyle(json)` (or `config.style.json`) applies a CesiumJS-style `Cesium3DTileStyle` to the main tileset:
+`${property}`, arithmetic, boolean logic, `conditions`, `color()`, `rgb()`, `rgba()`, `hsl()`, `hsla()`,
+`vec2/3/4` maths, `regExp()` with `=~`, `defines`, `meta`. `color`, `show` and `pointSize` are evaluated per feature
+(property-table row) and uploaded as a lookup texture that the vertex shader reads, so a new style updates the
+loaded tiles over the next frames (time-sliced, 4 ms a frame) without reloading them. The parser and evaluator
+(`Cesium3DTileStyle.h`) work without a GPU. Not supported: `isExactClass` / `isClass` / `getExactClassName`,
+and the point cloud built-ins `${POSITION}`, `${COLOR}`, `${NORMAL}`.
+
+**Point clouds** (`pnts` and glTF `POINTS`): per-vertex `COLOR_0` and `NORMAL` (lit), size attenuation from each tile's estimated
+point spacing, and eye-dome lighting (`config.pointCloud`). Per-point batch tables are styled too. Point *sizes* need OpenGL:
+bgfx cannot set a point size on Direct3D or through its SPIR-V path (Vulkan), where points are one pixel and unrounded.
+EDL needs three framebuffer attachments (otherwise points are drawn directly).
+
+**Clipping.** `setClippingPlanes(ClippingPlaneCollection)` takes planes in a local frame (`modelMatrix`, e.g. an ENU frame), with
+`unionClippingRegions`, and an `edgeColor` / `edgeWidth` band along the cut; they are converted to relative-to-eye in double
+precision every frame (up to 8). `setClippingPolygons(ClippingPolygonCollection)` cuts a vertical column through terrain and
+tiles inside the polygons (or only keeps them with `inverse`) using a mask texture drawn in the local tangent plane
+(keep polygons under ~100 km across). Standalone entity models are not clipped.
+
+**Imagery layers.** `config.imagery.layers` stacks up to four layers (the legacy `source.overlay*` is the bottom one):
+`Ion`, `TileMapService`, `WebMapService`, `WebMapTileService`, `ArcGisMapServer`, `OpenStreetMap` and `UrlTemplate` (XYZ).
+Each has `alpha`, `brightness`, `contrast`, `hue`, `saturation`, `gamma`, `show` and `splitDirection` (`Left` / `Right` / `None`),
+changeable at run time (`setImageryLayerAppearance`) without reloading tiles. Split layers show on one side of a
+divider that the user drags with the mouse (`setImagerySplitPosition`, `imagery.showSplitDivider`).
+
+```cpp
+viewer.setStyle(R"({"color": {"conditions": [["${Height} > 100", "color('red')"], ["true", "color('white')"]]}})");
+cesium_bgfx::ClippingPlaneCollection cut;
+cut.planes = {cesium_bgfx::ClippingPlane::fromPointNormal(pointOnGround, up)};
+cut.edgeWidth = 1.0f;
+viewer.setClippingPlanes(cut);
+```
+
+The test viewer has `--style`, `--imagery-osm`, `--imagery-xyz`, `--imagery-arcgis`, `--imagery-wms`, `--split` and `--clip-height`.
+
 ## Run the test viewer
 
 The viewer (`tests/viewer_test.cpp`) is an interactive program that exercises the

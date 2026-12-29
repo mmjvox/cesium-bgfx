@@ -1,10 +1,11 @@
-$input a_position, a_normal, a_tangent, a_texcoord0, a_texcoord1, a_texcoord2, a_color0, a_texcoord3, a_texcoord5, a_texcoord6
-$output v_worldPos, v_normal, v_tangent, v_texcoord0, v_overlayUv, v_color0, v_uvSet1
+$input a_position, a_normal, a_tangent, a_texcoord0, a_texcoord1, a_texcoord2, a_color0, a_texcoord3, a_texcoord4, a_texcoord5, a_texcoord6, a_texcoord7
+$output v_worldPos, v_normal, v_tangent, v_texcoord0, v_overlayUv, v_overlayUv2, v_color0, v_uvSet1, v_styleColor
 
 // u_model[1]: the model matrix for the flat map (rigid models).
 #define BGFX_CONFIG_MAX_BONES 2
 #include <bgfx_shader.sh>
 #include "scene_mode.sh"
+#include "style.sh"
 
 // Second vertex stream (see TileMapVertex): a_texcoord5 = map x, y relative to
 // the primitive's origin and the height; a_texcoord6 = geodetic surface normal.
@@ -40,4 +41,8 @@ void main()
     v_overlayUv = vec4(a_texcoord1, a_texcoord2);
     v_color0    = a_color0;
     v_uvSet1    = a_texcoord3;
+    v_overlayUv2 = a_texcoord4;
+
+    float stylePointSize;
+    fetchStyle(a_texcoord7, v_styleColor, stylePointSize);
 }

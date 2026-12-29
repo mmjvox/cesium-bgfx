@@ -21,7 +21,9 @@
 #include <cesium_bgfx/BgfxPrepareRendererResources.h>
 #include <cesium_bgfx/EntityPicker.h>
 #include <cesium_bgfx/VectorMath.h>
+#include "AdvancedRenderer.h"
 #include "EntityRenderer.h"
+#include "ImageryOverlayFactory.h"
 #include "SceneUniforms.h"
 #include <cesium_bgfx/SceneMorph.h>
 #include <cesium_bgfx/SceneView.h>
@@ -181,6 +183,8 @@ struct GlobeViewer::Impl {
     void createTileset();
     void destroyTileset();
     void createOverlay();
+    std::vector<ImageryLayerSettings> combinedLayers(const GlobeViewerConfig& cfg) const;
+    void refreshAppearances();
     void makeAdaptive();
     void armScreenshot();
     bool apply(GlobeViewerConfig next);
@@ -221,15 +225,11 @@ struct GlobeViewer::Impl {
     bgfx::UniformHandle uTexOcc          = BGFX_INVALID_HANDLE;
     bgfx::UniformHandle uUvSets          = BGFX_INVALID_HANDLE;
     bgfx::UniformHandle uUvSets2         = BGFX_INVALID_HANDLE;
-    bgfx::UniformHandle uTexOv0          = BGFX_INVALID_HANDLE;
-    bgfx::UniformHandle uTexOv1          = BGFX_INVALID_HANDLE;
     bgfx::UniformHandle uBaseColorFactor = BGFX_INVALID_HANDLE;
     bgfx::UniformHandle uPbrFactors      = BGFX_INVALID_HANDLE;
     bgfx::UniformHandle uEmissiveFactor  = BGFX_INVALID_HANDLE;
     bgfx::UniformHandle uSunDirIntensity = BGFX_INVALID_HANDLE;
     bgfx::UniformHandle uSunColorAmbient = BGFX_INVALID_HANDLE;
-    bgfx::UniformHandle uOv0Transform    = BGFX_INVALID_HANDLE;
-    bgfx::UniformHandle uOv1Transform    = BGFX_INVALID_HANDLE;
     bgfx::UniformHandle uOverlayFlags    = BGFX_INVALID_HANDLE;
     bgfx::UniformHandle uCameraUp        = BGFX_INVALID_HANDLE;
     bgfx::UniformHandle uMaterialFlags   = BGFX_INVALID_HANDLE;
@@ -239,6 +239,9 @@ struct GlobeViewer::Impl {
     bgfx::UniformHandle uUndergroundColor = BGFX_INVALID_HANDLE;
     bgfx::UniformHandle uUndergroundFade = BGFX_INVALID_HANDLE;
     SceneUniforms sceneUniforms;
+    AdvancedRenderer advanced;
+    // Index into combinedLayers() of each imagery layer that was created, in overlay order.
+    std::vector<size_t> activeLayerSources;
 
     // Scene mode: the morph between the globe and the flat map, and the map
     // projection. `pendingMorphSeconds` (guarded by `mutex`) is how long the
@@ -365,7 +368,42 @@ std::shared_ptr<CesiumAsync::IAssetAccessor> GlobeViewer::Impl::makeAssetAccesso
     return accessor;
 }
 
+// The legacy single overlay of DataSourceSettings (if set) is the bottom layer, then ImagerySettings::layers.
+std::vector<ImageryLayerSettings> GlobeViewer::Impl::combinedLayers(const GlobeViewerConfig& cfg) const {
+    std::vector<ImageryLayerSettings> layers;
+    if (cfg.source.overlayIonAssetId > 0) {
+        ImageryLayerSettings l;
+        l.name                    = "legacy-ion";
+        l.provider.type           = ImageryProviderType::Ion;
+        l.provider.ionAssetId     = cfg.source.overlayIonAssetId;
+        l.provider.ionAccessToken = cfg.source.ionAccessToken;
+        layers.push_back(std::move(l));
+    } else if (!cfg.source.overlayTmsUrl.empty()) {
+        ImageryLayerSettings l;
+        l.name          = "legacy-tms";
+        l.provider.type = ImageryProviderType::TileMapService;
+        l.provider.url  = cfg.source.overlayTmsUrl;
+        layers.push_back(std::move(l));
+    }
+    for (const ImageryLayerSettings& l : cfg.imagery.layers) {
+        layers.push_back(l);
+    }
+    return layers;
+}
+
+void GlobeViewer::Impl::refreshAppearances() {
+    const std::vector<ImageryLayerSettings> layers = combinedLayers(config);
+    std::vector<ImageryLayerAppearance> appearances;
+    for (const size_t source : activeLayerSources) {
+        if (source < layers.size()) {
+            appearances.push_back(layers[source].appearance);
+        }
+    }
+    advanced.setLayerAppearances(std::move(appearances));
+}
+
 void GlobeViewer::Impl::createOverlay() {
+    activeLayerSources.clear();
     if (!tileset) {
         return;
     }
@@ -373,18 +411,26 @@ void GlobeViewer::Impl::createOverlay() {
     overlayOptions.maximumScreenSpaceError = config.quality.overlayMaximumScreenSpaceError;
     overlayOptions.maximumTextureSize      = std::min<int32_t>(
         config.quality.overlayMaximumTextureSize, static_cast<int32_t>(bgfx::getCaps()->limits.maxTextureSize));
-    if (config.source.overlayIonAssetId > 0 && !config.source.ionAccessToken.empty()) {
-        std::printf("Attaching Cesium ion Raster Overlay Asset ID: %lld\n",
-                    static_cast<long long>(config.source.overlayIonAssetId));
-        tileset->getOverlays().add(new CesiumRasterOverlays::IonRasterOverlay(
-            "IonOverlay", config.source.overlayIonAssetId, config.source.ionAccessToken, overlayOptions));
-    } else if (config.source.overlayIonAssetId > 0) {
-        std::fprintf(stderr, "Warning: an ion overlay needs an ion access token; overlay ignored.\n");
-    } else if (!config.source.overlayTmsUrl.empty()) {
-        std::printf("Attaching TMS Raster Overlay: %s\n", config.source.overlayTmsUrl.c_str());
-        tileset->getOverlays().add(new CesiumRasterOverlays::TileMapServiceRasterOverlay(
-            "TmsOverlay", config.source.overlayTmsUrl, {}, {}, overlayOptions));
+
+    const std::vector<ImageryLayerSettings> layers = combinedLayers(config);
+    for (size_t i = 0; i < layers.size(); ++i) {
+        if (activeLayerSources.size() >= BgfxTileRenderResources::kMaxRasterOverlays) {
+            std::fprintf(stderr, "Warning: at most %zu imagery layers are drawn; the rest are ignored.\n",
+                         BgfxTileRenderResources::kMaxRasterOverlays);
+            break;
+        }
+        // The name carries the layer's slot to the renderer (see overlayLayerIndex()).
+        auto overlay = createRasterOverlay("cbgfx-layer-" + std::to_string(activeLayerSources.size()), layers[i].provider,
+                                           config.source.ionAccessToken, overlayOptions);
+        if (!overlay) {
+            continue;
+        }
+        std::printf("Attaching imagery layer %zu: %s\n", activeLayerSources.size(),
+                    layers[i].name.empty() ? "(unnamed)" : layers[i].name.c_str());
+        tileset->getOverlays().add(overlay);
+        activeLayerSources.push_back(i);
     }
+    refreshAppearances();
 }
 
 void GlobeViewer::Impl::createTileset() {
@@ -527,8 +573,16 @@ bool GlobeViewer::Impl::apply(GlobeViewerConfig next) {
                                next.source.ionAssetId != old.source.ionAssetId ||
                                next.source.ionAccessToken != old.source.ionAccessToken;
     const bool rebuild       = sourceChanged || next.hardware.diskCache != old.hardware.diskCache;
-    const bool overlayChanged = next.source.overlayIonAssetId != old.source.overlayIonAssetId ||
-                                next.source.overlayTmsUrl != old.source.overlayTmsUrl ||
+    bool layersChanged = false;
+    {
+        const auto before = combinedLayers(old);
+        const auto after  = combinedLayers(next);
+        layersChanged     = before.size() != after.size();
+        for (size_t i = 0; !layersChanged && i < before.size(); ++i) {
+            layersChanged = !(before[i].provider == after[i].provider);
+        }
+    }
+    const bool overlayChanged = layersChanged ||
                                 next.quality.overlayMaximumScreenSpaceError !=
                                     old.quality.overlayMaximumScreenSpaceError ||
                                 next.quality.overlayMaximumTextureSize != old.quality.overlayMaximumTextureSize;
@@ -552,6 +606,10 @@ bool GlobeViewer::Impl::apply(GlobeViewerConfig next) {
             createOverlay();
         }
     }
+
+    // Imagery appearance, style, clipping and point clouds take effect without reloading anything.
+    advanced.setConfig(next);
+    refreshAppearances();
 
     // Adaptive controller: depends on quality, vsync and the FPS cap.
     if (next.quality != old.quality || next.display.vsync != old.display.vsync ||
@@ -696,16 +754,12 @@ bool GlobeViewer::Impl::initialize() {
     uTexOcc   = bgfx::createUniform("s_texOcclusion", bgfx::UniformType::Sampler);
     uUvSets   = bgfx::createUniform("u_uvSets", bgfx::UniformType::Vec4);
     uUvSets2  = bgfx::createUniform("u_uvSets2", bgfx::UniformType::Vec4);
-    uTexOv0   = bgfx::createUniform("s_texOverlay0", bgfx::UniformType::Sampler);
-    uTexOv1   = bgfx::createUniform("s_texOverlay1", bgfx::UniformType::Sampler);
 
     uBaseColorFactor = bgfx::createUniform("u_baseColorFactor", bgfx::UniformType::Vec4);
     uPbrFactors      = bgfx::createUniform("u_pbrFactors", bgfx::UniformType::Vec4);
     uEmissiveFactor  = bgfx::createUniform("u_emissiveFactor", bgfx::UniformType::Vec4);
     uSunDirIntensity = bgfx::createUniform("u_sunDirIntensity", bgfx::UniformType::Vec4);
     uSunColorAmbient = bgfx::createUniform("u_sunColorAmbient", bgfx::UniformType::Vec4);
-    uOv0Transform    = bgfx::createUniform("u_overlay0Transform", bgfx::UniformType::Vec4);
-    uOv1Transform    = bgfx::createUniform("u_overlay1Transform", bgfx::UniformType::Vec4);
     uOverlayFlags    = bgfx::createUniform("u_overlayFlags", bgfx::UniformType::Vec4);
     uCameraUp        = bgfx::createUniform("u_cameraUp", bgfx::UniformType::Vec4);
     uMaterialFlags   = bgfx::createUniform("u_materialFlags", bgfx::UniformType::Vec4);
@@ -724,6 +778,10 @@ bool GlobeViewer::Impl::initialize() {
     if (!entityRenderer.init(bgfxContext, *pRendererResources, asyncSystem, config.vector.fontPath)) {
         std::fprintf(stderr, "Entities will not be drawn (vector renderer failed to initialize).\n");
     }
+    if (!advanced.init(bgfxContext)) {
+        std::fprintf(stderr, "Warning: advanced rendering (styles, clipping, point clouds) failed to initialize.\n");
+    }
+    advanced.setConfig(config);
     createTileset();
 
     // 5. Set up double-precision WGS84 globe camera.
@@ -734,6 +792,9 @@ bool GlobeViewer::Impl::initialize() {
     camera.setTarget(config.camera.longitudeDeg, config.camera.latitudeDeg, config.camera.targetHeight,
                      config.camera.distance, config.camera.headingDeg, config.camera.pitchDeg);
     input.setSettings(effectiveControls(config));
+    input.setPointerHook([this](InputController::PointerEvent e, double x, double y) {
+        return advanced.onPointer(static_cast<int>(e), x, y);
+    });
 
     makeAdaptive();
 
@@ -1067,6 +1128,11 @@ bool GlobeViewer::Impl::renderFrame() {
         }
     }
 
+    if (advanced.splitDirty()) {
+        std::lock_guard<std::mutex> splitLock(mutex);
+        config.imagery.splitPosition = advanced.splitPosition();
+    }
+
     bgfxContext.handleResizeIfNeeded();
     const uint32_t width  = bgfxContext.getWidth();
     const uint32_t height = bgfxContext.getHeight();
@@ -1148,6 +1214,18 @@ bool GlobeViewer::Impl::renderFrame() {
         bgfx::setViewRect(view, 0, 0, static_cast<uint16_t>(width), static_cast<uint16_t>(height));
     }
     bgfx::touch(kMainView);
+    {
+        AdvancedFrame af;
+        af.eyeEcef          = camera.getPositionEcef();
+        af.width            = width;
+        af.height           = height;
+        af.verticalFovRad   = camera.getVerticalFovRad();
+        af.view             = viewRte;
+        af.proj             = proj;
+        af.homogeneousDepth = homogeneousDepth;
+        af.windowWidth      = viewportW;
+        advanced.beginFrame(af);
+    }
 
     // Render procedural sky dome & horizon glow first (depth write off).
     // (The sky is the globe's: there is none above a flat map.)
@@ -1192,12 +1270,7 @@ bool GlobeViewer::Impl::renderFrame() {
     };
 
     const auto drawResources = [&](const BgfxTileRenderResources* pResources, bool isModel) {
-        const auto& ov0 = pResources->rasterOverlays[0];
-        const auto& ov1 = pResources->rasterOverlays[1];
-        const glm::vec4 ov0Transform(ov0.translation, ov0.scale);
-        const glm::vec4 ov1Transform(ov1.translation, ov1.scale);
-        const glm::vec4 ovFlags(ov0.active ? 1.0f : 0.0f, ov1.active ? 1.0f : 0.0f,
-                                static_cast<float>(camera.getAltitudeMeters()), config.lighting.fogDensity);
+        const glm::vec4 ovFlags(0.0f, 0.0f, static_cast<float>(camera.getAltitudeMeters()), config.lighting.fogDensity);
 
         auto resolveTex = [&](int32_t idx, bgfx::TextureHandle fallback) {
             if (idx >= 0 && static_cast<size_t>(idx) < pResources->textures.size() &&
@@ -1246,7 +1319,12 @@ bool GlobeViewer::Impl::renderFrame() {
             const glm::vec4 globeParams(translucency.frontFaceAlpha, translucency.backFaceAlpha,
                                         cameraUnderground ? 1.0f : 0.0f, blended ? 1.0f : 0.0f);
 
-            const bool alphaBlended = prim.alphaBlend || blended;
+            const bool isPoints     = prim.topology == PrimitiveTopology::PointList;
+            const bool styleTrans   = !isModel && !isPoints && advanced.styleTranslucent(prim);
+            if (isPoints && !bgfx::isValid(advanced.pointProgram())) {
+                continue;
+            }
+            const bool alphaBlended = prim.alphaBlend || blended || styleTrans;
             uint64_t state =
                 BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | bgfxContext.depthTestState() | BGFX_STATE_MSAA;
             if (alphaBlended) {
@@ -1254,7 +1332,7 @@ bool GlobeViewer::Impl::renderFrame() {
             }
             // A translucent globe leaves the depth buffer alone, so what is
             // below it shows; otherwise it hides it as any surface does.
-            if (!(prim.alphaBlend || (blended && translucency.enabled))) {
+            if (!(prim.alphaBlend || styleTrans || (blended && translucency.enabled))) {
                 state |= BGFX_STATE_WRITE_Z;
             }
 
@@ -1292,12 +1370,28 @@ bool GlobeViewer::Impl::renderFrame() {
                     bgfx::setIndexBuffer(prim.ibh);
                 }
 
+                if (isPoints) {
+                    // Point clouds: their own program (size, style, eye-dome lighting pass).
+                    bgfx::setUniform(uSunDirIntensity, glm::value_ptr(sunDirIntensity));
+                    bgfx::setUniform(uSunColorAmbient, glm::value_ptr(sunColorAmbient));
+                    bgfx::setUniform(uCameraUp, glm::value_ptr(camLocalUp));
+                    sceneUniforms.set(scene);
+                    const glm::vec4 pointMapOffset(static_cast<float>(prim.mapOrigin.x + wrap - scene.eyeMap.x),
+                                                   static_cast<float>(prim.mapOrigin.y - scene.eyeMap.y), 0.0f, 0.0f);
+                    bgfx::setUniform(uMapOffset, glm::value_ptr(pointMapOffset));
+                    advanced.bindPointState(prim);
+                    bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | BGFX_STATE_WRITE_Z |
+                                   bgfxContext.depthTestState() | BGFX_STATE_MSAA | BGFX_STATE_PT_POINTS);
+                    bgfx::submit(advanced.pointView(kMainView), advanced.pointProgram());
+                    advanced.notePointsDrawn();
+                    ++drawCalls;
+                    continue;
+                }
+                advanced.bindTileState(*pResources, prim, isModel, whiteTex);
                 bgfx::setTexture(0, uTexColor, resolveTex(prim.baseColorTexIndex, whiteTex));
                 bgfx::setTexture(1, uTexMR, resolveTex(prim.metallicRoughnessTexIndex, whiteTex));
                 bgfx::setTexture(2, uTexNorm, resolveTex(prim.normalTexIndex, normalTex));
                 bgfx::setTexture(3, uTexEmis, resolveTex(prim.emissiveTexIndex, whiteTex));
-                bgfx::setTexture(4, uTexOv0, ov0.active ? ov0.texture : whiteTex);
-                bgfx::setTexture(5, uTexOv1, ov1.active ? ov1.texture : whiteTex);
                 bgfx::setTexture(6, uTexOcc, resolveTex(prim.occlusionTexIndex, whiteTex));
 
                 bgfx::setUniform(uUvSets, glm::value_ptr(uvSets));
@@ -1307,8 +1401,6 @@ bool GlobeViewer::Impl::renderFrame() {
                 bgfx::setUniform(uEmissiveFactor, glm::value_ptr(emissiveFactor));
                 bgfx::setUniform(uSunDirIntensity, glm::value_ptr(sunDirIntensity));
                 bgfx::setUniform(uSunColorAmbient, glm::value_ptr(sunColorAmbient));
-                bgfx::setUniform(uOv0Transform, glm::value_ptr(ov0Transform));
-                bgfx::setUniform(uOv1Transform, glm::value_ptr(ov1Transform));
                 bgfx::setUniform(uOverlayFlags, glm::value_ptr(ovFlags));
                 bgfx::setUniform(uCameraUp, glm::value_ptr(camLocalUp));
                 bgfx::setUniform(uMaterialFlags, glm::value_ptr(materialFlags));
@@ -1366,6 +1458,9 @@ bool GlobeViewer::Impl::renderFrame() {
             groundVersion ^= reinterpret_cast<uintptr_t>(pTile.get()) * 0xff51afd7ed558ccdull;
         }
 
+        // Re-evaluate the 3D Tiles style where it changed (time-sliced; tiles keep drawing meanwhile).
+        advanced.updateStyles(viewUpdate.tilesToRenderThisFrame, 0.004);
+
         for (const Cesium3DTilesSelection::Tile::ConstPointer& pTile : viewUpdate.tilesToRenderThisFrame) {
             if (!pTile) {
                 continue;
@@ -1405,6 +1500,8 @@ bool GlobeViewer::Impl::renderFrame() {
     for (const BgfxTileRenderResources* pModel : entityRenderer.modelsToDraw()) {
         drawResources(pModel, true);
     }
+
+    advanced.endFrame();
 
     // HUD overlay via bgfx debug text.
     bgfx::dbgTextClear();
@@ -1741,6 +1838,7 @@ void GlobeViewer::Impl::shutdown() {
     destroyTileset();
     adaptiveQuality.reset();
 
+    advanced.shutdown();
     entityRenderer.shutdown();
     pRendererResources->shutdownGpuResources();
     skyRenderer.shutdown();
@@ -1763,15 +1861,11 @@ void GlobeViewer::Impl::shutdown() {
     destroyUniform(uTexOcc);
     destroyUniform(uCameraUp);
     destroyUniform(uOverlayFlags);
-    destroyUniform(uOv1Transform);
-    destroyUniform(uOv0Transform);
     destroyUniform(uSunColorAmbient);
     destroyUniform(uSunDirIntensity);
     destroyUniform(uEmissiveFactor);
     destroyUniform(uPbrFactors);
     destroyUniform(uBaseColorFactor);
-    destroyUniform(uTexOv1);
-    destroyUniform(uTexOv0);
     destroyUniform(uTexEmis);
     destroyUniform(uTexNorm);
     destroyUniform(uTexMR);
@@ -1906,6 +2000,51 @@ bool GlobeViewer::setLighting(const LightingSettings& lighting) {
 
 bool GlobeViewer::setScene(const SceneSettings& scene) {
     return change([&](GlobeViewerConfig& c) { c.scene = scene; });
+}
+
+bool GlobeViewer::setImagery(const ImagerySettings& imagery) {
+    return change([&](GlobeViewerConfig& c) { c.imagery = imagery; });
+}
+
+bool GlobeViewer::setImageryLayerAppearance(size_t layerIndex, const ImageryLayerAppearance& appearance) {
+    return change([&](GlobeViewerConfig& c) {
+        if (layerIndex < c.imagery.layers.size()) {
+            c.imagery.layers[layerIndex].appearance = appearance;
+        }
+    });
+}
+
+bool GlobeViewer::setImagerySplitPosition(float position) {
+    return change([&](GlobeViewerConfig& c) { c.imagery.splitPosition = std::clamp(position, 0.0f, 1.0f); });
+}
+
+bool GlobeViewer::setStyle(const std::string& json, std::string* error) {
+    if (!json.empty()) {
+        std::string message;
+        if (!Cesium3DTileStyle::fromJson(json, &message)) {
+            if (error) {
+                *error = message;
+            }
+            return false;
+        }
+    }
+    return change([&](GlobeViewerConfig& c) { c.style.json = json; });
+}
+
+bool GlobeViewer::setStyleSettings(const TilesetStyleSettings& style) {
+    return change([&](GlobeViewerConfig& c) { c.style = style; });
+}
+
+bool GlobeViewer::setPointCloudSettings(const PointCloudSettings& points) {
+    return change([&](GlobeViewerConfig& c) { c.pointCloud = points; });
+}
+
+bool GlobeViewer::setClippingPlanes(const ClippingPlaneCollection& planes) {
+    return change([&](GlobeViewerConfig& c) { c.clipping.planes = planes; });
+}
+
+bool GlobeViewer::setClippingPolygons(const ClippingPolygonCollection& polygons) {
+    return change([&](GlobeViewerConfig& c) { c.clipping.polygons = polygons; });
 }
 
 bool GlobeViewer::setSceneMode(SceneMode mode, double morphDurationSeconds) {

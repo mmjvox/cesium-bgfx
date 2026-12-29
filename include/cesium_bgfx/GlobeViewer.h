@@ -129,6 +129,24 @@ public:
     // SceneSettings::undergroundInspection).
     bool setUndergroundInspection(bool enabled);
 
+    // --- Imagery, styling, point clouds and clipping ------------------------------
+    // Imagery layers draped on the main tileset (WMS, WMTS, ArcGIS MapServer, OpenStreetMap /
+    // XYZ, TMS, ion), bottom to top. Changing a provider re-creates the layers; changing only
+    // an appearance (alpha, brightness, contrast, hue, saturation, gamma, split direction,
+    // visibility) or the split position applies on the next frame. Works from any thread.
+    bool setImagery(const ImagerySettings& imagery);
+    bool setImageryLayerAppearance(size_t layerIndex, const ImageryLayerAppearance& appearance);
+    // 0 = left edge, 1 = right edge. The user can also drag the divider.
+    bool setImagerySplitPosition(float position);
+    // Applies a 3D Tiles style (JSON, see Cesium3DTileStyle) to the main tileset. Returns
+    // false, with the reason in `error`, for an invalid style; an empty string removes it.
+    // Tiles are not reloaded; the lookup texture is rebuilt over the next frames.
+    bool setStyle(const std::string& json, std::string* error = nullptr);
+    bool setStyleSettings(const TilesetStyleSettings& style);
+    bool setPointCloudSettings(const PointCloudSettings& points);
+    bool setClippingPlanes(const ClippingPlaneCollection& planes);
+    bool setClippingPolygons(const ClippingPolygonCollection& polygons);
+
     // --- Entities and vector data ------------------------------------------
     // Points, lines, polygons, billboards, labels and glTF models placed on the
     // globe, optionally draped onto the loaded terrain / 3D Tiles (see Entity

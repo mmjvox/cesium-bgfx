@@ -1,6 +1,9 @@
 #pragma once
 
+#include <cesium_bgfx/Cesium3DTileStyle.h>
+#include <cesium_bgfx/Clipping.h>
 #include <cesium_bgfx/ControlSettings.h>
+#include <cesium_bgfx/ImageryLayers.h>
 #include <cesium_bgfx/Export.h>
 #include <cesium_bgfx/MapProjection.h>
 
@@ -271,6 +274,57 @@ struct VectorSettings {
 };
 
 // ---------------------------------------------------------------------------
+// 3D Tiles styling, point clouds, clipping
+// ---------------------------------------------------------------------------
+
+// A 3D Tiles style (Cesium3DTileStyle JSON) applied to the main tileset. Changing
+// it re-evaluates the features and updates a lookup texture; tiles are not reloaded.
+struct TilesetStyleSettings {
+    bool operator==(const TilesetStyleSettings&) const = default;
+
+    // Style JSON, e.g. {"color": "${Height} > 50 ? color('red') : color('white')"}.
+    // Empty = no style. An invalid style is reported on stderr and ignored.
+    std::string json{};
+    StyleColorBlendMode colorBlendMode = StyleColorBlendMode::Highlight;
+    float colorBlendAmount = 0.5f; // StyleColorBlendMode::Mix
+};
+
+// Eye-dome lighting: a screen-space pass that darkens points that have nearer
+// neighbours, so the depth of a point cloud and its silhouettes read clearly.
+struct EyeDomeLightingSettings {
+    bool operator==(const EyeDomeLightingSettings&) const = default;
+
+    bool enabled = true;
+    float strength = 1.0f; // 0 = none
+    float radius = 1.0f;   // neighbour distance in pixels
+};
+
+// How point clouds (3D Tiles `pnts`, glTF POINTS primitives) are drawn. Point sizes
+// need OpenGL: other backends draw one-pixel points (a bgfx limitation).
+struct PointCloudSettings {
+    bool operator==(const PointCloudSettings&) const = default;
+
+    // Size in pixels without attenuation; with it, the reference for the style's pointSize.
+    float pointSize = 3.0f;
+    // Grow points as the camera approaches so neighbours keep touching, from the
+    // estimated spacing of each tile's points.
+    bool attenuation = true;
+    float attenuationScale = 1.0f; // multiplies the spacing in pixels
+    float minimumPointSize = 1.0f;
+    float maximumPointSize = 24.0f;
+    // Light points that have normals (two-sided diffuse + ambient).
+    bool lighting = true;
+    EyeDomeLightingSettings eyeDomeLighting{};
+};
+
+struct ClippingSettings {
+    bool operator==(const ClippingSettings&) const = default;
+
+    ClippingPlaneCollection planes{};
+    ClippingPolygonCollection polygons{};
+};
+
+// ---------------------------------------------------------------------------
 // Everything GlobeViewer needs.
 // ---------------------------------------------------------------------------
 struct GlobeViewerConfig {
@@ -283,6 +337,13 @@ struct GlobeViewerConfig {
     ScreenshotSettings screenshot{};
     VectorSettings vector{};
     SceneSettings scene{};
+
+    // Imagery layers draped on the main tileset (see ImageryLayers.h); the legacy
+    // source.overlay* settings, if set, form a first layer below them.
+    ImagerySettings imagery{};
+    TilesetStyleSettings style{};
+    PointCloudSettings pointCloud{};
+    ClippingSettings clipping{};
 
     // Keyboard and mouse: what each input does, and how the camera feels.
     // Defaults follow CesiumJS. Every action can be disabled or remapped, also

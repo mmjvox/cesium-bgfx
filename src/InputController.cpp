@@ -75,6 +75,8 @@ struct InputController::State {
     uint32_t viewportHeight = 1;
     double clock = 0.0;
     double lastDelta = 1.0 / 60.0;
+    PointerHook pointerHook;
+    bool hookDragging = false;
 
     // Devices.
     double x = 0.0;
@@ -476,6 +478,19 @@ void InputController::onMouseButton(MouseButton button, bool pressed, uint8_t mo
         return;
     }
 
+    if (button == MouseButton::Left && s.pointerHook) {
+        if (pressed) {
+            if (s.pointerHook(PointerEvent::Down, s.x, s.y)) {
+                s.hookDragging = true;
+                return;
+            }
+        } else if (s.hookDragging) {
+            s.hookDragging = false;
+            s.pointerHook(PointerEvent::Up, s.x, s.y);
+            return;
+        }
+    }
+
     if (pressed) {
         s.mouseDown[index] = true;
         s.press[index] = {s.x, s.y, modifiers, false};
@@ -516,6 +531,11 @@ void InputController::onMouseButton(MouseButton button, bool pressed, uint8_t mo
     }
 }
 
+void InputController::setPointerHook(PointerHook hook) {
+    _s->pointerHook = std::move(hook);
+    _s->hookDragging = false;
+}
+
 void InputController::onCursorPos(double x, double y) {
     State& s = *_s;
     if (!s.hasCursor) {
@@ -528,6 +548,12 @@ void InputController::onCursorPos(double x, double y) {
     const double dy = y - s.y;
     s.x = x;
     s.y = y;
+    if (s.pointerHook) {
+        const bool owned = s.pointerHook(PointerEvent::Move, x, y);
+        if (owned && s.hookDragging) {
+            return;
+        }
+    }
     for (int i = 0; i < 3; ++i) {
         if (s.mouseDown[i] && !s.press[i].moved &&
             std::hypot(x - s.press[i].x, y - s.press[i].y) > kClickSlopPixels) {

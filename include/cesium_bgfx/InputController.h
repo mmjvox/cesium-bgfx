@@ -5,6 +5,7 @@
 #include <cesium_bgfx/GlobeCamera.h>
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 
 namespace cesium_bgfx {
@@ -59,6 +60,15 @@ public:
     bool consume(ControlAction action);
     // True while a held action's input is down (the sun keys, camera keys).
     bool isActive(ControlAction action) const;
+
+    // A hook that sees the left mouse button and the cursor before the camera does
+    // (used for the imagery split divider). It is called with Down / Up on the left
+    // button, and with Move on every cursor move; returning true takes the Down
+    // (the camera ignores that press) or, for Move and Up, says the hook is in a
+    // drag it owns. Positions are window coordinates.
+    enum class PointerEvent : uint8_t { Down, Move, Up };
+    using PointerHook = std::function<bool(PointerEvent event, double x, double y)>;
+    void setPointerHook(PointerHook hook);
 
     // Last known cursor position, window coordinates.
     double cursorX() const noexcept;

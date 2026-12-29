@@ -14,6 +14,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -29,6 +30,10 @@ struct CESIUM_BGFX_API TileVertex {
     uint32_t abgr;
     // Second material UV set (see BgfxPrimitiveRenderResource::*UvSet).
     float u1, v1;
+    // Raster overlay coordinate sets 2 and 3 (sets 0 and 1 are ou0..ov1).
+    float ou2, ov2, ou3, ov3;
+    // Cell of the 3D Tiles style lookup texture: feature ID + 1, or 0 without a feature.
+    float featureCell;
 
     static bgfx::VertexLayout getLayout();
 };
@@ -50,6 +55,8 @@ struct CESIUM_BGFX_API TileMapVertex {
 
 struct AttachedRasterOverlay {
     bgfx::TextureHandle texture = BGFX_INVALID_HANDLE;
+    // Which of the vertices' four overlay coordinate sets the texture uses.
+    int32_t uvSet = 0;
     glm::vec2 translation{0.0f, 0.0f};
     glm::vec2 scale{1.0f, 1.0f};
     bool active = false;
@@ -93,6 +100,8 @@ struct CESIUM_BGFX_API FeatureIdTextureData {
     // sampler's wrap modes. -1 when the texture is invalid or the ID is the null ID.
     int64_t sample(glm::vec2 uv) const noexcept;
 };
+
+struct PrimitiveStyleState; // 3D Tiles style evaluation progress (GlobeViewer.cpp)
 
 struct PickingPrimitiveData {
     // Rebased local positions (same origin as vertex buffer) and triangle indices.
@@ -146,11 +155,26 @@ struct BgfxPrimitiveRenderResource {
     bool alphaBlend = false;   // alphaMode BLEND
     bool unlit = false;        // KHR_materials_unlit
 
+    // Rows of the primitive's property table (feature cells = count + 1); 0 if none.
+    int64_t featureCount = 0;
+    // Typical distance between neighbouring points (m), for point size attenuation.
+    float pointSpacing = 0.05f;
+    // The mesh has NORMAL: point clouds are lit.
+    bool hasNormals = false;
+
+    // The 3D Tiles style lookup texture of this primitive (see Cesium3DTileStyle.h),
+    // created and replaced by the viewer when the style changes; owned here.
+    bgfx::TextureHandle styleLut = BGFX_INVALID_HANDLE;
+    uint64_t styleLutVersion = 0;     // style version `styleLut` holds
+    bool styleTranslucent = false;    // some feature's style colour is translucent
+    std::shared_ptr<PrimitiveStyleState> styleState;
+
     PickingPrimitiveData picking;
 };
 
 struct BgfxTileRenderResources {
-    static constexpr size_t kMaxRasterOverlays = 2;
+    // Imagery layers per tile; rasterOverlays[i] is the layer named "cbgfx-layer-i".
+    static constexpr size_t kMaxRasterOverlays = 4;
 
     std::vector<bgfx::TextureHandle> textures;
     std::vector<BgfxPrimitiveRenderResource> primitives;

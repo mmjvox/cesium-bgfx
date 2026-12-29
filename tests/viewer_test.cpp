@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -27,6 +29,13 @@ void printUsage(const char* argv0) {
         "  --ion-token <token>         Cesium ion Access Token (or set CESIUM_ION_TOKEN env var)\n"
         "  --overlay-ion <id>          Drape a Cesium ion Raster Overlay (e.g. 2 = Bing Aerial)\n"
         "  --overlay-tms <url>         Drape a TMS Raster Overlay from URL\n"
+        "  --imagery-osm               Add an OpenStreetMap imagery layer\n"
+        "  --imagery-xyz <template>    Add an XYZ imagery layer ({z}/{x}/{y})\n"
+        "  --imagery-arcgis <url>      Add an ArcGIS MapServer imagery layer\n"
+        "  --imagery-wms <url> <layers>  Add a WMS imagery layer (use --wms-layers for the names)\n"
+        "  --split <left|right>        Draw the last added imagery layer on one side of a draggable divider\n"
+        "  --style <json|@file>        3D Tiles style (Cesium3DTileStyle JSON)\n"
+        "  --clip-height <m>           Clip everything below this height (a clipping plane)\n"
         "Camera and lighting:\n"
         "  --lon <deg> --lat <deg>     Initial target (default: -122.4194, 37.7749)\n"
         "  --dist <meters>             Initial camera distance (default: 15000)\n"
@@ -246,6 +255,13 @@ ParseResult parseArgs(int argc, char** argv, cesium_bgfx::GlobeViewerConfig& con
             config.lighting.sunFromClock = true;
             continue;
         }
+        if (arg == "--imagery-osm") {
+            cesium_bgfx::ImageryLayerSettings layer;
+            layer.name = "osm";
+            layer.provider.type = cesium_bgfx::ImageryProviderType::OpenStreetMap;
+            config.imagery.layers.push_back(std::move(layer));
+            continue;
+        }
         if (arg == "--exhaust") {
             vector.exhaust = true;
             continue;
@@ -285,6 +301,46 @@ ParseResult parseArgs(int argc, char** argv, cesium_bgfx::GlobeViewerConfig& con
             ok = parseNumber(value, config.source.overlayIonAssetId);
         } else if (arg == "--overlay-tms") {
             config.source.overlayTmsUrl = value;
+        } else if (arg == "--imagery-xyz" || arg == "--imagery-arcgis" || arg == "--imagery-wms") {
+            cesium_bgfx::ImageryLayerSettings layer;
+            layer.name = arg.substr(2);
+            if (arg == "--imagery-xyz") {
+                layer.provider.type = cesium_bgfx::ImageryProviderType::UrlTemplate;
+                layer.provider.url = value;
+            } else if (arg == "--imagery-arcgis") {
+                layer.provider.type = cesium_bgfx::ImageryProviderType::ArcGisMapServer;
+                layer.provider.url = value;
+            } else {
+                layer.provider.type = cesium_bgfx::ImageryProviderType::WebMapService;
+                layer.provider.url = value;
+                layer.provider.layers = i + 1 < argc ? argv[++i] : "";
+            }
+            config.imagery.layers.push_back(std::move(layer));
+        } else if (arg == "--split") {
+            if (config.imagery.layers.empty()) {
+                ok = false;
+            } else {
+                config.imagery.layers.back().appearance.splitDirection =
+                    value == "right" ? cesium_bgfx::ImagerySplitDirection::Right : cesium_bgfx::ImagerySplitDirection::Left;
+            }
+        } else if (arg == "--style") {
+            if (!value.empty() && value[0] == '@') {
+                std::ifstream in(value.substr(1));
+                config.style.json.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            } else {
+                config.style.json = value;
+            }
+        } else if (arg == "--clip-height") {
+            double height = 0.0;
+            ok = parseNumber(value, height);
+            if (ok) {
+                // Keep what is above `height` metres on the ellipsoid, at the camera's target.
+                const glm::dvec3 up = cesium_bgfx::vectormath::surfaceNormal(config.camera.longitudeDeg, config.camera.latitudeDeg);
+                const glm::dvec3 p = cesium_bgfx::vectormath::toEcef({config.camera.longitudeDeg, config.camera.latitudeDeg, height});
+                config.clipping.planes.planes = {cesium_bgfx::ClippingPlane::fromPointNormal(p, up)};
+                config.clipping.planes.edgeWidth = 1.0f;
+                config.clipping.planes.edgeColor = {1.0f, 0.6f, 0.1f, 1.0f};
+            }
         } else if (arg == "--sun-az") {
             ok = parseNumber(value, config.lighting.sunAzimuthDeg);
         } else if (arg == "--sun-el") {

@@ -10,7 +10,9 @@
 #include <CesiumGltfContent/GltfUtilities.h>
 #include <CesiumImage/ImageAsset.h>
 #include <CesiumImage/ImageDecoder.h>
+#include <CesiumRasterOverlays/RasterOverlay.h>
 #include <CesiumRasterOverlays/RasterOverlayTile.h>
+#include <CesiumGltf/ExtensionModelExtStructuralMetadata.h>
 
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/vec2.hpp>
@@ -66,6 +68,9 @@ struct PreparedPrimitiveData {
     float alphaCutoff = -1.0f;
     bool alphaBlend = false;
     bool unlit = false;
+    int64_t featureCount = 0;
+    float pointSpacing = 0.05f;
+    bool hasNormals = false;
 
     PickingPrimitiveData picking;
 
@@ -667,6 +672,22 @@ int64_t FeatureIdTextureData::sample(glm::vec2 uv) const noexcept {
     return id == nullFeatureId ? -1 : id;
 }
 
+namespace {
+
+// The imagery layer an overlay tile belongs to: overlays are named "cbgfx-layer-<n>"
+// (several layers can share one texture coordinate set, so the coordinate ID is not enough).
+int32_t overlayLayerIndex(const CesiumRasterOverlays::RasterOverlayTile& rasterTile, int32_t fallback) {
+    const std::string& name = rasterTile.getOverlay().getName();
+    static const std::string kPrefix = "cbgfx-layer-";
+    if (name.rfind(kPrefix, 0) == 0) {
+        const int n = std::atoi(name.c_str() + kPrefix.size());
+        return n >= 0 && static_cast<size_t>(n) < BgfxTileRenderResources::kMaxRasterOverlays ? n : -1;
+    }
+    return fallback >= 0 && static_cast<size_t>(fallback) < BgfxTileRenderResources::kMaxRasterOverlays ? fallback : -1;
+}
+
+} // namespace
+
 bgfx::VertexLayout TileVertex::getLayout() {
     bgfx::VertexLayout layout;
     layout.begin()
@@ -678,6 +699,8 @@ bgfx::VertexLayout TileVertex::getLayout() {
         .add(bgfx::Attrib::TexCoord2, 2, bgfx::AttribType::Float)
         .add(bgfx::Attrib::Color0,    4, bgfx::AttribType::Uint8, true)
         .add(bgfx::Attrib::TexCoord3, 2, bgfx::AttribType::Float)
+        .add(bgfx::Attrib::TexCoord4, 4, bgfx::AttribType::Float)
+        .add(bgfx::Attrib::TexCoord7, 1, bgfx::AttribType::Float)
         .end();
     return layout;
 }
@@ -894,6 +917,8 @@ BgfxPrepareRendererResources::prepareInLoadThread(
                 v.abgr = 0xFFFFFFFFu;
                 v.u1 = 0.0f;
                 v.v1 = 0.0f;
+                v.ou2 = v.ov2 = v.ou3 = v.ov3 = 0.0f;
+                v.featureCell = 0.0f;
                 primData.picking.positions[i] = glm::vec3(v.x, v.y, v.z);
             }
 
@@ -951,6 +976,17 @@ BgfxPrepareRendererResources::prepareInLoadThread(
                 });
             }
 
+            for (int set = 2; set < 4; ++set) {
+                if (auto it = primitive.attributes.find("_CESIUMOVERLAY_" + std::to_string(set));
+                    it != primitive.attributes.end()) {
+                    extractUvAttribute(gltf, it->second, vertexCount, [&](size_t i, float u, float v) {
+                        TileVertex& tv = primData.vertices[i];
+                        (set == 2 ? tv.ou2 : tv.ou3) = u;
+                        (set == 2 ? tv.ov2 : tv.ov3) = v;
+                    });
+                }
+            }
+
             // COLOR_0
             if (auto colIt = primitive.attributes.find("COLOR_0");
                 colIt != primitive.attributes.end()) {
@@ -959,6 +995,46 @@ BgfxPrepareRendererResources::prepareInLoadThread(
 
             // EXT_mesh_features (_FEATURE_ID_0)
             extractFeatureIds(gltf, primitive, vertexCount, primData.picking);
+            primData.hasNormals = hasNormals;
+            {
+                // Rows of the property table; a table without a feature ID attribute or texture
+                // (e.g. a point cloud's per-point batch table) is indexed by vertex.
+                const int32_t table = primData.picking.propertyTableIndex;
+                const auto* pMeta = gltf.getExtension<CesiumGltf::ExtensionModelExtStructuralMetadata>();
+                if (table >= 0 && pMeta && static_cast<size_t>(table) < pMeta->propertyTables.size()) {
+                    primData.featureCount = pMeta->propertyTables[static_cast<size_t>(table)].count;
+                    const auto* pFeatures = primitive.getExtension<CesiumGltf::ExtensionExtMeshFeatures>();
+                    const bool hasIds = !primData.picking.featureIds.empty() || primData.picking.featureIdTexture.valid();
+                    if (!hasIds && pFeatures && !pFeatures->featureIds.empty() && !pFeatures->featureIds[0].attribute &&
+                        !pFeatures->featureIds[0].texture) {
+                        primData.picking.featureIds.resize(vertexCount);
+                        for (size_t i = 0; i < vertexCount; ++i) {
+                            primData.picking.featureIds[i] = static_cast<int64_t>(i);
+                        }
+                    }
+                }
+                if (!primData.picking.featureIds.empty()) {
+                    for (size_t i = 0; i < vertexCount; ++i) {
+                        const int64_t id = primData.picking.featureIds[i];
+                        primData.vertices[i].featureCell = id >= 0 ? static_cast<float>(id + 1) : 0.0f;
+                    }
+                } else if (primData.picking.featureIdTexture.valid() &&
+                           primData.picking.featureIdTexture.uvs.size() == vertexCount) {
+                    for (size_t i = 0; i < vertexCount; ++i) {
+                        const int64_t id = primData.picking.featureIdTexture.sample(primData.picking.featureIdTexture.uvs[i]);
+                        primData.vertices[i].featureCell = id >= 0 ? static_cast<float>(id + 1) : 0.0f;
+                    }
+                }
+                if (topology == PrimitiveTopology::PointList) {
+                    glm::vec3 lo(1e30f), hi(-1e30f);
+                    for (const TileVertex& v : primData.vertices) {
+                        lo = glm::min(lo, glm::vec3(v.x, v.y, v.z));
+                        hi = glm::max(hi, glm::vec3(v.x, v.y, v.z));
+                    }
+                    // About one point per square of the cloud's footprint (a surface scan).
+                    primData.pointSpacing = std::max(1e-3f, glm::length(hi - lo) / std::sqrt(static_cast<float>(vertexCount)));
+                }
+            }
 
             // Indices, converted to what bgfx draws: triangle strips and fans become
             // triangle lists, line loops become line strips.
@@ -1257,6 +1333,9 @@ void* BgfxPrepareRendererResources::prepareInMainThread(
         gpuPrim.alphaCutoff = primData.alphaCutoff;
         gpuPrim.alphaBlend = primData.alphaBlend;
         gpuPrim.unlit = primData.unlit;
+        gpuPrim.featureCount = primData.featureCount;
+        gpuPrim.pointSpacing = primData.pointSpacing;
+        gpuPrim.hasNormals = primData.hasNormals;
         gpuPrim.picking = std::move(primData.picking);
 
         const bgfx::Memory* vbMem = bgfx::copy(
@@ -1326,6 +1405,9 @@ void BgfxPrepareRendererResources::free(
             if (bgfx::isValid(prim.ibh)) {
                 bgfx::destroy(prim.ibh);
             }
+            if (bgfx::isValid(prim.styleLut)) {
+                bgfx::destroy(prim.styleLut);
+            }
         }
         for (bgfx::TextureHandle tex : pGpuResources->textures) {
             if (bgfx::isValid(tex)) {
@@ -1367,6 +1449,9 @@ void BgfxPrepareRendererResources::freeStandaloneModel(BgfxTileRenderResources* 
         if (bgfx::isValid(prim.ibh)) {
             bgfx::destroy(prim.ibh);
         }
+        if (bgfx::isValid(prim.styleLut)) {
+            bgfx::destroy(prim.styleLut);
+        }
     }
     for (bgfx::TextureHandle tex : pResources->textures) {
         if (bgfx::isValid(tex)) {
@@ -1379,12 +1464,12 @@ void BgfxPrepareRendererResources::freeStandaloneModel(BgfxTileRenderResources* 
 void BgfxPrepareRendererResources::attachRasterInMainThread(
     const Cesium3DTilesSelection::Tile& tile,
     int32_t overlayTextureCoordinateID,
-    const CesiumRasterOverlays::RasterOverlayTile& /*rasterTile*/,
+    const CesiumRasterOverlays::RasterOverlayTile& rasterTile,
     void* pMainThreadRendererResources,
     const glm::dvec2& translation,
     const glm::dvec2& scale) {
-    if (overlayTextureCoordinateID < 0 ||
-        static_cast<size_t>(overlayTextureCoordinateID) >= BgfxTileRenderResources::kMaxRasterOverlays) {
+    const int32_t layer = overlayLayerIndex(rasterTile, overlayTextureCoordinateID);
+    if (layer < 0 || overlayTextureCoordinateID < 0 || overlayTextureCoordinateID >= 4) {
         return;
     }
 
@@ -1402,8 +1487,8 @@ void BgfxPrepareRendererResources::attachRasterInMainThread(
         return;
     }
 
-    AttachedRasterOverlay& slot =
-        pTileResources->rasterOverlays[static_cast<size_t>(overlayTextureCoordinateID)];
+    AttachedRasterOverlay& slot = pTileResources->rasterOverlays[static_cast<size_t>(layer)];
+    slot.uvSet = overlayTextureCoordinateID;
     slot.texture = pRasterResources->texture;
     slot.translation = glm::vec2(static_cast<float>(translation.x), static_cast<float>(translation.y));
     slot.scale = glm::vec2(static_cast<float>(scale.x), static_cast<float>(scale.y));
@@ -1413,10 +1498,10 @@ void BgfxPrepareRendererResources::attachRasterInMainThread(
 void BgfxPrepareRendererResources::detachRasterInMainThread(
     const Cesium3DTilesSelection::Tile& tile,
     int32_t overlayTextureCoordinateID,
-    const CesiumRasterOverlays::RasterOverlayTile& /*rasterTile*/,
+    const CesiumRasterOverlays::RasterOverlayTile& rasterTile,
     void* /*pMainThreadRendererResources*/) noexcept {
-    if (overlayTextureCoordinateID < 0 ||
-        static_cast<size_t>(overlayTextureCoordinateID) >= BgfxTileRenderResources::kMaxRasterOverlays) {
+    const int32_t layer = overlayLayerIndex(rasterTile, overlayTextureCoordinateID);
+    if (layer < 0) {
         return;
     }
 
@@ -1432,8 +1517,7 @@ void BgfxPrepareRendererResources::detachRasterInMainThread(
         return;
     }
 
-    pTileResources->rasterOverlays[static_cast<size_t>(overlayTextureCoordinateID)] =
-        AttachedRasterOverlay{};
+    pTileResources->rasterOverlays[static_cast<size_t>(layer)] = AttachedRasterOverlay{};
 }
 
 void* BgfxPrepareRendererResources::prepareRasterInLoadThread(
