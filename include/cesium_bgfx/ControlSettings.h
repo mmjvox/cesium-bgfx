@@ -130,6 +130,11 @@ enum class ControlAction : uint8_t {
     QualityMedium,
     QualityHigh,
     QualityUltra,
+    // Scene mode (Key bindings, one-shots): morph to the 3D globe, the 2D map
+    // or Columbus view (2.5D).
+    SceneMode3D,
+    SceneMode2D,
+    SceneModeColumbus,
 
     // Simulation clock (Key bindings, one-shots).
     ClockTogglePlay, // pause / resume the clock

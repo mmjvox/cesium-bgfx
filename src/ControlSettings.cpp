@@ -62,6 +62,12 @@ std::vector<InputBinding> defaultBindings(ControlAction action) {
             return {B::key(Key::Num3)};
         case ControlAction::QualityUltra:
             return {B::key(Key::Num4)};
+        case ControlAction::SceneMode3D:
+            return {B::key(Key::F1)};
+        case ControlAction::SceneMode2D:
+            return {B::key(Key::F2)};
+        case ControlAction::SceneModeColumbus:
+            return {B::key(Key::F3)};
         case ControlAction::ClockTogglePlay:
             return {B::key(Key::Space)};
         case ControlAction::ClockFaster:
@@ -202,6 +208,9 @@ const char* actionName(ControlAction action) noexcept {
         case ControlAction::QualityMedium: return "QualityMedium";
         case ControlAction::QualityHigh: return "QualityHigh";
         case ControlAction::QualityUltra: return "QualityUltra";
+        case ControlAction::SceneMode3D: return "SceneMode3D";
+        case ControlAction::SceneMode2D: return "SceneMode2D";
+        case ControlAction::SceneModeColumbus: return "SceneModeColumbus";
         case ControlAction::ClockTogglePlay: return "ClockTogglePlay";
         case ControlAction::ClockFaster: return "ClockFaster";
         case ControlAction::ClockSlower: return "ClockSlower";

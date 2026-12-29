@@ -84,7 +84,8 @@ function(compile_bgfx_shader_pair PROFILE_NAME PLATFORM PROFILE_VS PROFILE_FS SH
             --profile ${PROFILE_VS}
             --varyingdef "${VARYING_DEF}"
             -i "${BGFX_SHADER_INCLUDE_DIR}"
-        DEPENDS shaderc "${VS_IN}" "${VARYING_DEF}"
+            -i "${SHADER_SRC_DIR}"
+        DEPENDS shaderc "${VS_IN}" "${VARYING_DEF}" "${SHADER_SRC_DIR}/scene_mode.sh"
         COMMENT "Compiling vs_${SHADER_BASE}.sc (${PROFILE_NAME})"
         VERBATIM
     )
@@ -99,7 +100,8 @@ function(compile_bgfx_shader_pair PROFILE_NAME PLATFORM PROFILE_VS PROFILE_FS SH
             --profile ${PROFILE_FS}
             --varyingdef "${VARYING_DEF}"
             -i "${BGFX_SHADER_INCLUDE_DIR}"
-        DEPENDS shaderc "${FS_IN}" "${VARYING_DEF}"
+            -i "${SHADER_SRC_DIR}"
+        DEPENDS shaderc "${FS_IN}" "${VARYING_DEF}" "${SHADER_SRC_DIR}/scene_mode.sh"
         COMMENT "Compiling fs_${SHADER_BASE}.sc (${PROFILE_NAME})"
         VERBATIM
     )
@@ -144,6 +146,8 @@ set(CESIUM_BGFX_SOURCES
     src/BgfxPrepareRendererResources.cpp
     src/ControlSettings.cpp
     src/GlobeCamera.cpp
+    src/MapProjection.cpp
+    src/SceneMorph.cpp
     src/InputController.cpp
     src/GlobeViewer.cpp
     src/SkyRenderer.cpp
@@ -291,6 +295,14 @@ if(CESIUM_BGFX_BUILD_TESTS)
     target_link_libraries(camera-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})
     add_test(NAME camera COMMAND camera-test)
 
+    # Scene modes: projections, morph factors, the camera on the flat map (no GPU).
+    add_executable(scene-mode-test tests/scene_mode_test.cpp)
+    target_link_libraries(scene-mode-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(scene-mode-test PRIVATE -Wall -Wextra)
+    endif()
+    add_test(NAME scene_mode COMMAND scene-mode-test)
+
     # Reversed-Z projection and depth conventions (no GPU).
     add_executable(reversed-z-test tests/reversed_z_test.cpp)
     target_link_libraries(reversed-z-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})
@@ -326,6 +338,15 @@ if(CESIUM_BGFX_BUILD_TESTS)
         target_compile_options(time-dynamic-test PRIVATE -Wall -Wextra)
     endif()
     add_test(NAME time_dynamic COMMAND time-dynamic-test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data)
+
+    # Scene modes through the renderers on bgfx's no-op backend (no GPU).
+    add_executable(scene-mode-gpu-test tests/scene_mode_gpu_test.cpp)
+    target_include_directories(scene-mode-gpu-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(scene-mode-gpu-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(scene-mode-gpu-test PRIVATE -Wall -Wextra)
+    endif()
+    add_test(NAME scene_mode_gpu COMMAND scene-mode-gpu-test ${CMAKE_CURRENT_BINARY_DIR})
 
     add_executable(auto-quality-test tests/auto_quality_test.cpp)
     target_link_libraries(auto-quality-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})

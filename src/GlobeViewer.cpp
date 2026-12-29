@@ -22,6 +22,9 @@
 #include <cesium_bgfx/EntityPicker.h>
 #include <cesium_bgfx/VectorMath.h>
 #include "EntityRenderer.h"
+#include "SceneUniforms.h"
+#include <cesium_bgfx/SceneMorph.h>
+#include <cesium_bgfx/SceneView.h>
 #include <cesium_bgfx/HardwareProbe.h>
 #include <cesium_bgfx/GlobeViewer.h>
 #include <cesium_bgfx/InputController.h>
@@ -41,6 +44,7 @@
 #include <limits>
 #include <spdlog/spdlog.h>
 
+#include <glm/gtc/quaternion.hpp>
 #include <glm/gtc/type_ptr.hpp>
 #include <glm/mat3x3.hpp>
 #include <glm/mat4x4.hpp>
@@ -119,6 +123,21 @@ glm::vec3 computeSunDirectionEcef(const glm::dvec3& cameraPosEcef, double azimut
     return glm::vec3(sunEcef);
 }
 
+// The controls in effect: underground inspection turns collision detection off.
+ControlSettings effectiveControls(const GlobeViewerConfig& config) {
+    ControlSettings controls = config.controls;
+    if (config.scene.undergroundInspection) {
+        controls.enableCollisionDetection = false;
+    }
+    return controls;
+}
+
+// Alpha-by-distance as the shader wants it: near, far, alpha at near, alpha at far.
+glm::vec4 fadeUniform(const NearFarAlpha& fade) {
+    return glm::vec4(static_cast<float>(fade.nearMeters), static_cast<float>(std::max(fade.farMeters, fade.nearMeters + 1e-3)),
+                     fade.nearAlpha, fade.farAlpha);
+}
+
 void logPickResult(const PickResult& pick) {
     if (!pick.hit) {
         std::printf("[Pick] No hit.\n");
@@ -169,6 +188,9 @@ struct GlobeViewer::Impl {
     void handleActions();
     void sampleSurface(double deltaTime);
     PickResult pickAt(double mouseX, double mouseY, uint32_t viewportW, uint32_t viewportH);
+    PickResult pickAtMap(double mouseX, double mouseY, uint32_t viewportW, uint32_t viewportH);
+    SceneView makeSceneView(uint32_t width, uint32_t height) const;
+    void startSceneMode(SceneMode mode, double seconds);
     void publishPick(const PickResult& result);
 
     std::shared_ptr<Window> window;
@@ -211,6 +233,20 @@ struct GlobeViewer::Impl {
     bgfx::UniformHandle uOverlayFlags    = BGFX_INVALID_HANDLE;
     bgfx::UniformHandle uCameraUp        = BGFX_INVALID_HANDLE;
     bgfx::UniformHandle uMaterialFlags   = BGFX_INVALID_HANDLE;
+    bgfx::UniformHandle uMapOffset       = BGFX_INVALID_HANDLE;
+    bgfx::UniformHandle uGlobeParams     = BGFX_INVALID_HANDLE;
+    bgfx::UniformHandle uGlobeFade       = BGFX_INVALID_HANDLE;
+    bgfx::UniformHandle uUndergroundColor = BGFX_INVALID_HANDLE;
+    bgfx::UniformHandle uUndergroundFade = BGFX_INVALID_HANDLE;
+    SceneUniforms sceneUniforms;
+
+    // Scene mode: the morph between the globe and the flat map, and the map
+    // projection. `pendingMorphSeconds` (guarded by `mutex`) is how long the
+    // next change of config.scene.mode morphs for (< 0: the configured default).
+    SceneMorph morph;
+    MapProjection projection;
+    double pendingMorphSeconds = -1.0;
+    std::atomic<double> morphProgress{1.0};
 
     std::shared_ptr<ThreadPoolTaskProcessor> pTaskProcessor;
     CesiumAsync::AsyncSystem asyncSystem;
@@ -457,7 +493,9 @@ bool GlobeViewer::Impl::apply(GlobeViewerConfig next) {
     // A different renderer or GPU needs a new bgfx instance and window.
     if (next.hardware.rendererType != config.hardware.rendererType ||
         next.hardware.gpuVendorId != config.hardware.gpuVendorId ||
-        next.hardware.gpuDeviceId != config.hardware.gpuDeviceId) {
+        next.hardware.gpuDeviceId != config.hardware.gpuDeviceId ||
+        next.scene.projection != config.scene.projection) {
+        // (A new map projection places every tile and entity on the map again.)
         return restartGraphics(std::move(next));
     }
 
@@ -521,8 +559,17 @@ bool GlobeViewer::Impl::apply(GlobeViewerConfig next) {
         makeAdaptive();
     }
 
-    if (next.controls != old.controls) {
-        input.setSettings(next.controls);
+    if (next.controls != old.controls || next.scene.undergroundInspection != old.scene.undergroundInspection) {
+        input.setSettings(effectiveControls(next));
+    }
+    if (next.scene.mode != old.scene.mode) {
+        double seconds;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            seconds             = pendingMorphSeconds;
+            pendingMorphSeconds = -1.0;
+        }
+        startSceneMode(next.scene.mode, seconds < 0.0 ? next.scene.morphDurationSeconds : seconds);
     }
     if (next.camera != old.camera) {
         camera.setTarget(next.camera.longitudeDeg, next.camera.latitudeDeg, next.camera.targetHeight,
@@ -536,6 +583,52 @@ bool GlobeViewer::Impl::apply(GlobeViewerConfig next) {
         std::signal(SIGTERM, onQuitSignal);
     }
     return true;
+}
+
+// How this frame is drawn: where between the globe and the flat map the scene
+// is, both cameras' eyes, and the copies of the map a 2D view shows.
+SceneView GlobeViewer::Impl::makeSceneView(uint32_t width, uint32_t height) const {
+    SceneView scene;
+    scene.mode                       = morph.mode();
+    scene.projection                 = projection;
+    scene.globeBlend                 = morph.globeBlend();
+    scene.heightScale                = morph.heightScale();
+    scene.exaggeration               = std::max(0.0, config.scene.terrainExaggeration);
+    scene.exaggerationRelativeHeight = config.scene.terrainExaggerationRelativeHeight;
+    scene.eyeEcef                    = camera.getPositionEcef();
+    const GlobeCamera::MapPose pose  = camera.getMapPose();
+    scene.eyeMap                     = pose.position;
+
+    const double w = scene.globeBlend;
+    scene.nearPlane = w <= 0.0 ? camera.getNearPlane()
+                    : w >= 1.0 ? camera.getMapNearPlane()
+                               : std::min(camera.getNearPlane(), camera.getMapNearPlane());
+
+    // The 2D map repeats around the world: draw every copy that can be seen.
+    scene.wrapOffsets = {0.0};
+    if (scene.showsMap() && (morph.mode() == SceneMode::Scene2D || morph.fromMode() == SceneMode::Scene2D)) {
+        const double worldWidth = projection.worldWidth();
+        const double aspect     = static_cast<double>(std::max(1u, width)) / static_cast<double>(std::max(1u, height));
+        const double halfHeight = std::max(1.0, pose.position.z) * std::tan(camera.getVerticalFovRad() * 0.5);
+        // The view can be turned, so reach as far as its corners.
+        const double reach = std::hypot(halfHeight * aspect, halfHeight) * 1.05;
+        const int first    = static_cast<int>(std::floor((pose.position.x - reach + 0.5 * worldWidth) / worldWidth));
+        const int last     = static_cast<int>(std::floor((pose.position.x + reach + 0.5 * worldWidth) / worldWidth));
+        scene.wrapOffsets.clear();
+        for (int k = std::max(first, -4); k <= std::min(last, 4); ++k) {
+            scene.wrapOffsets.push_back(static_cast<double>(k) * worldWidth);
+        }
+        if (scene.wrapOffsets.empty()) {
+            scene.wrapOffsets = {0.0};
+        }
+    }
+    return scene;
+}
+
+void GlobeViewer::Impl::startSceneMode(SceneMode mode, double seconds) {
+    morph.setMode(mode, seconds);
+    camera.setSceneMode(mode, seconds);
+    morphProgress = morph.morphTime();
 }
 
 bool GlobeViewer::Impl::restartGraphics(GlobeViewerConfig next) {
@@ -616,9 +709,17 @@ bool GlobeViewer::Impl::initialize() {
     uOverlayFlags    = bgfx::createUniform("u_overlayFlags", bgfx::UniformType::Vec4);
     uCameraUp        = bgfx::createUniform("u_cameraUp", bgfx::UniformType::Vec4);
     uMaterialFlags   = bgfx::createUniform("u_materialFlags", bgfx::UniformType::Vec4);
+    uMapOffset       = bgfx::createUniform("u_mapOffset", bgfx::UniformType::Vec4);
+    uGlobeParams     = bgfx::createUniform("u_globeParams", bgfx::UniformType::Vec4);
+    uGlobeFade       = bgfx::createUniform("u_globeFade", bgfx::UniformType::Vec4);
+    uUndergroundColor = bgfx::createUniform("u_undergroundColor", bgfx::UniformType::Vec4);
+    uUndergroundFade = bgfx::createUniform("u_undergroundFade", bgfx::UniformType::Vec4);
+    sceneUniforms.create();
 
     // 3. GPU resources for tile content, then the tileset itself.
+    projection = MapProjection(config.scene.projection);
     pRendererResources = std::make_shared<BgfxPrepareRendererResources>();
+    pRendererResources->setMapProjection(projection);
     pRendererResources->initGpuResources();
     if (!entityRenderer.init(bgfxContext, *pRendererResources, asyncSystem, config.vector.fontPath)) {
         std::fprintf(stderr, "Entities will not be drawn (vector renderer failed to initialize).\n");
@@ -626,9 +727,13 @@ bool GlobeViewer::Impl::initialize() {
     createTileset();
 
     // 5. Set up double-precision WGS84 globe camera.
+    camera.setMapProjection(projection);
+    camera.setSceneMode(config.scene.mode, 0.0);
+    morph         = SceneMorph(config.scene.mode);
+    morphProgress = 1.0;
     camera.setTarget(config.camera.longitudeDeg, config.camera.latitudeDeg, config.camera.targetHeight,
                      config.camera.distance, config.camera.headingDeg, config.camera.pitchDeg);
-    input.setSettings(config.controls);
+    input.setSettings(effectiveControls(config));
 
     makeAdaptive();
 
@@ -648,6 +753,20 @@ bool GlobeViewer::Impl::initialize() {
 
 // Settings toggles bound to keys (see ControlSettings); each fires once per press.
 void GlobeViewer::Impl::handleActions() {
+    // Scene mode keys: morph over the configured duration.
+    for (const auto& [action, mode] : {std::pair{ControlAction::SceneMode3D, SceneMode::Scene3D},
+                                       std::pair{ControlAction::SceneMode2D, SceneMode::Scene2D},
+                                       std::pair{ControlAction::SceneModeColumbus, SceneMode::ColumbusView}}) {
+        if (input.consume(action)) {
+            std::lock_guard<std::mutex> lock(mutex);
+            GlobeViewerConfig next = pendingConfig ? *pendingConfig : config;
+            if (next.scene.mode != mode) {
+                next.scene.mode     = mode;
+                pendingMorphSeconds = -1.0;
+                pendingConfig       = std::move(next);
+            }
+        }
+    }
     const bool fKey = input.consume(ControlAction::ToggleFullscreen);
     const bool vKey = input.consume(ControlAction::ToggleVsync);
     const bool cKey = input.consume(ControlAction::ToggleDiskCache);
@@ -719,8 +838,19 @@ void GlobeViewer::Impl::sampleSurface(double deltaTime) {
 
     const auto& ellipsoid = CesiumGeospatial::Ellipsoid::WGS84;
     const ControlSettings& controls = input.settings();
-    const double altitude           = camera.getAltitudeMeters();
-    const glm::dvec3 position       = camera.getPositionEcef();
+    // On the flat map the camera is where the map position unprojects to; the
+    // look-at point and the camera's pose in 3D are only an approximation of it.
+    const SceneMode mode        = camera.getSceneMode();
+    const bool flat             = mode != SceneMode::Scene3D;
+    const double altitude       = flat ? camera.getMapAltitudeMeters() : camera.getAltitudeMeters();
+    const glm::dvec3 position   = camera.getPositionEcef();
+    // What is drawn is the exaggerated terrain: the camera has to keep above that.
+    const SceneView exaggeration = [&] {
+        SceneView v;
+        v.exaggeration               = std::max(0.0, config.scene.terrainExaggeration);
+        v.exaggerationRelativeHeight = config.scene.terrainExaggerationRelativeHeight;
+        return v;
+    }();
 
     if (lastRenderedTiles.empty()) {
         camera.setSurfaceHeightBelow(std::nullopt);
@@ -729,16 +859,19 @@ void GlobeViewer::Impl::sampleSurface(double deltaTime) {
     }
 
     // Terrain is a rounding error from far away.
-    if (altitude > 200000.0) {
+    if (altitude > 200000.0 || mode == SceneMode::Scene2D) {
         camera.setGroundHeight(0.0);
     } else if (const auto distance = TilePicker::castRay(position, camera.getForwardEcef(), lastRenderedTiles)) {
         if (const auto carto = ellipsoid.cartesianToCartographic(position + camera.getForwardEcef() * *distance)) {
-            camera.setGroundHeight(carto->height);
+            camera.setGroundHeight(exaggeration.exaggerate(carto->height));
         }
     }
 
+    // The surface below is also needed to tell whether the camera is underground.
+    const bool wantsBelow = config.scene.globeTranslucency.blended();
     camera.setSurfaceHeightBelow(std::nullopt);
-    if (!(controls.enabled && controls.enableCollisionDetection && altitude < controls.collisionCheckHeight)) {
+    const bool collides = controls.enabled && controls.enableCollisionDetection && altitude < controls.collisionCheckHeight;
+    if (mode == SceneMode::Scene2D || !((collides || wantsBelow) && altitude < controls.collisionCheckHeight)) {
         lastSafePosition.reset();
         return;
     }
@@ -750,7 +883,13 @@ void GlobeViewer::Impl::sampleSurface(double deltaTime) {
     //    teleports (fly-to, set view), not movement through the terrain.
     constexpr double kMaxSweepMeters = 5000.0;
     glm::dvec3 current = position;
-    if (lastSafePosition) {
+    if (flat) {
+        // The camera's place on the map, as a point above the globe.
+        const CesiumGeospatial::Cartographic eye = camera.getEyeCartographic();
+        current = ellipsoid.cartographicToCartesian(eye);
+        lastSafePosition.reset();
+    }
+    if (lastSafePosition && collides) {
         const glm::dvec3 delta = current - *lastSafePosition;
         const double length    = glm::length(delta);
         if (length > kMaxSweepMeters) {
@@ -788,11 +927,13 @@ void GlobeViewer::Impl::sampleSurface(double deltaTime) {
         probeFrom(ellipsoid.cartographicToCartesian(
             CesiumGeospatial::Cartographic(currentCarto->longitude, currentCarto->latitude, kTerrainTop)));
     }
-    camera.setSurfaceHeightBelow(surfaceHeight);
+    camera.setSurfaceHeightBelow(surfaceHeight ? std::optional<double>(exaggeration.exaggerate(*surfaceHeight))
+                                               : std::nullopt);
 
     // The position is safe to come back to when it is above the surface (or the
     // surface is unknown).
-    if (!surfaceHeight || (currentCarto && currentCarto->height >= *surfaceHeight + 0.5 * controls.collisionClearance)) {
+    if (!flat && (!surfaceHeight ||
+                  (currentCarto && currentCarto->height >= exaggeration.exaggerate(*surfaceHeight) + 0.5 * controls.collisionClearance))) {
         lastSafePosition = current;
     }
 }
@@ -937,6 +1078,9 @@ bool GlobeViewer::Impl::renderFrame() {
     handleClockActions(simTime);
     updateTracking(simTime);
 
+    morph.update(deltaTime);
+    morphProgress = morph.morphTime();
+
     input.update(deltaTime);
     sampleSurface(deltaTime);
 
@@ -969,9 +1113,36 @@ bool GlobeViewer::Impl::renderFrame() {
     const glm::vec4 sunColorAmbient(1.0f, 0.96f, 0.90f, config.lighting.ambientStrength);
     const glm::vec4 camLocalUp(glm::vec3(camera.getLocalUpEcef()), 0.0f);
 
+    // Where between the globe and the flat map this frame is (see SceneView).
+    const SceneView scene = makeSceneView(width, height);
+    const double blend    = scene.globeBlend;
+
     // Set RTE view (eye at origin) and altitude-adaptive perspective projection.
-    const glm::mat4 viewRte = camera.getViewMatrixRte();
-    const glm::mat4 proj    = camera.getProjectionMatrix(width, height, homogeneousDepth, bgfxContext.isReversedZ());
+    // Between the globe and the map the camera turns from one pose to the other;
+    // positions are relative to the eye in both, so blending them blends eyes.
+    glm::mat4 viewRte = camera.getViewMatrixRte();
+    glm::mat4 proj    = camera.getProjectionMatrix(width, height, homogeneousDepth, bgfxContext.isReversedZ());
+    if (blend > 0.0) {
+        const GlobeCamera::MapPose pose = camera.getMapPose();
+        const auto cameraToWorld        = [](const glm::dvec3& forward, const glm::dvec3& up) {
+            const glm::dvec3 right = glm::normalize(glm::cross(forward, up));
+            return glm::dmat3(right, glm::cross(right, forward), -forward);
+        };
+        const glm::dquat qMap =
+            glm::quat_cast(cameraToWorld(mapToRenderAxes(pose.forward), mapToRenderAxes(pose.up)));
+        glm::dquat q = qMap;
+        if (blend < 1.0) {
+            const glm::dquat qGlobe = glm::quat_cast(cameraToWorld(camera.getForwardEcef(), camera.getUpEcef()));
+            q                       = glm::slerp(qGlobe, qMap, blend);
+        }
+        viewRte = glm::mat4(glm::dmat4(glm::transpose(glm::mat3_cast(q))));
+
+        const double aspect = static_cast<double>(width) / static_cast<double>(std::max(1u, height));
+        const double nearP  = blend >= 1.0 ? camera.getMapNearPlane() : std::min(camera.getNearPlane(), camera.getMapNearPlane());
+        const double farP   = blend >= 1.0 ? camera.getMapFarPlane() : std::max(camera.getFarPlane(), camera.getMapFarPlane());
+        proj = glm::mat4(GlobeCamera::makePerspective(camera.getVerticalFovRad(), aspect, nearP, farP,
+                                                      homogeneousDepth, bgfxContext.isReversedZ()));
+    }
     for (const bgfx::ViewId view : {kMainView, kBlendView, kVectorView}) {
         bgfx::setViewTransform(view, glm::value_ptr(viewRte), glm::value_ptr(proj));
         bgfx::setViewRect(view, 0, 0, static_cast<uint16_t>(width), static_cast<uint16_t>(height));
@@ -979,7 +1150,10 @@ bool GlobeViewer::Impl::renderFrame() {
     bgfx::touch(kMainView);
 
     // Render procedural sky dome & horizon glow first (depth write off).
-    skyRenderer.render(kMainView, camera, width, height, sunDirEcef);
+    // (The sky is the globe's: there is none above a flat map.)
+    if (blend <= 0.0) {
+        skyRenderer.render(kMainView, camera, width, height, sunDirEcef);
+    }
 
     uint32_t renderedTiles = 0;
     uint32_t drawCalls     = 0;
@@ -988,7 +1162,36 @@ bool GlobeViewer::Impl::renderFrame() {
     const glm::dvec3 camPosEcef         = camera.getPositionEcef();
     const bgfx::TextureHandle whiteTex  = pRendererResources->getFallbackWhiteTexture();
     const bgfx::TextureHandle normalTex = pRendererResources->getFallbackNormalTexture();
-    const auto drawResources = [&](const BgfxTileRenderResources* pResources) {
+    // The globe's own tiles may be drawn translucent / double-sided (see
+    // GlobeTranslucencySettings); standalone models never are.
+    const GlobeTranslucencySettings& translucency = config.scene.globeTranslucency;
+    const bool blendGlobe                         = translucency.blended();
+    const glm::vec4 globeFade                     = fadeUniform(translucency.alphaByDistance);
+    const glm::vec4 undergroundFade               = fadeUniform(translucency.undergroundAlphaByDistance);
+    const glm::vec4 undergroundColor(translucency.undergroundColor[0], translucency.undergroundColor[1],
+                                     translucency.undergroundColor[2], translucency.undergroundColor[3]);
+    const bool cameraUnderground = camera.isUnderground();
+    const auto& ellipsoid        = CesiumGeospatial::Ellipsoid::WGS84;
+
+    // A standalone model is one rigid object: on the map it keeps its shape and
+    // its orientation relative to the local East-North-Up frame.
+    const auto rigidMapModel = [&](const glm::dmat4& modelToEcef, double wrap) {
+        const glm::dvec3 origin(modelToEcef[3]);
+        const glm::dvec3 map = projection.projectEcef(origin);
+        const glm::dmat4 enu = CesiumGeospatial::GlobeTransforms::eastNorthUpToFixedFrame(origin, ellipsoid);
+        const glm::dmat3 enuBasis(glm::normalize(glm::dvec3(enu[0])), glm::normalize(glm::dvec3(enu[1])),
+                                  glm::normalize(glm::dvec3(enu[2])));
+        const glm::dmat3 local = glm::transpose(enuBasis) * glm::dmat3(modelToEcef);
+        // East, north and up are the renderer's Y, Z and X.
+        const glm::dmat3 mapBasis(glm::dvec3(0.0, 1.0, 0.0), glm::dvec3(0.0, 0.0, 1.0), glm::dvec3(1.0, 0.0, 0.0));
+        const glm::dmat3 rotation = mapBasis * local;
+        glm::dmat4 out(rotation);
+        out[3] = glm::dvec4(scene.exaggerate(map.z) * scene.heightScale - scene.eyeMap.z,
+                            map.x + wrap - scene.eyeMap.x, map.y - scene.eyeMap.y, 1.0);
+        return out;
+    };
+
+    const auto drawResources = [&](const BgfxTileRenderResources* pResources, bool isModel) {
         const auto& ov0 = pResources->rasterOverlays[0];
         const auto& ov1 = pResources->rasterOverlays[1];
         const glm::vec4 ov0Transform(ov0.translation, ov0.scale);
@@ -1004,29 +1207,31 @@ bool GlobeViewer::Impl::renderFrame() {
             return fallback;
         };
 
+        const bool globeSurface = !isModel;
+        const bool blended      = globeSurface && blendGlobe;
+        // Draw the map once per visible copy of the world.
+        const std::vector<double> single{0.0};
+        const std::vector<double>& wraps = scene.showsMap() ? scene.wrapOffsets : single;
+
         for (const cesium_bgfx::BgfxPrimitiveRenderResource& prim : pResources->primitives) {
-            if (!bgfx::isValid(prim.vbh)) {
+            if (!bgfx::isValid(prim.vbh) || !bgfx::isValid(prim.mapVbh)) {
                 continue;
             }
 
             // Relative-to-Eye (RTE) origin rebasing in double precision BEFORE float cast!
             glm::dmat4 modelRte = prim.modelToEcef;
             modelRte[3]         = glm::dvec4(glm::dvec3(modelRte[3]) - camPosEcef, 1.0);
-            const glm::mat4 modelRteFloat(modelRte);
-
-            bgfx::setTransform(glm::value_ptr(modelRteFloat));
-            bgfx::setVertexBuffer(0, prim.vbh);
-            if (bgfx::isValid(prim.ibh)) {
-                bgfx::setIndexBuffer(prim.ibh);
+            if (isModel && scene.exaggeration != 1.0) {
+                // A model is moved with the ground below it, not stretched.
+                const glm::dvec3 origin(prim.modelToEcef[3]);
+                if (const auto carto = ellipsoid.cartesianToCartographic(origin)) {
+                    modelRte[3] += glm::dvec4(ellipsoid.geodeticSurfaceNormal(origin) *
+                                                  ((scene.exaggeration - 1.0) *
+                                                   (carto->height - scene.exaggerationRelativeHeight)),
+                                              0.0);
+                }
             }
-
-            bgfx::setTexture(0, uTexColor, resolveTex(prim.baseColorTexIndex, whiteTex));
-            bgfx::setTexture(1, uTexMR, resolveTex(prim.metallicRoughnessTexIndex, whiteTex));
-            bgfx::setTexture(2, uTexNorm, resolveTex(prim.normalTexIndex, normalTex));
-            bgfx::setTexture(3, uTexEmis, resolveTex(prim.emissiveTexIndex, whiteTex));
-            bgfx::setTexture(4, uTexOv0, ov0.active ? ov0.texture : whiteTex);
-            bgfx::setTexture(5, uTexOv1, ov1.active ? ov1.texture : whiteTex);
-            bgfx::setTexture(6, uTexOcc, resolveTex(prim.occlusionTexIndex, whiteTex));
+            const glm::mat4 modelRteFloat(modelRte);
 
             // 0 = no normal map, 1 = vertex tangents, 2 = derivative-based frame.
             const float normalMode = (prim.normalTexIndex < 0) ? 0.0f : (prim.hasTangents ? 1.0f : 2.0f);
@@ -1035,27 +1240,23 @@ bool GlobeViewer::Impl::renderFrame() {
                                    prim.occlusionUvSet);
             const glm::vec4 uvSets2(prim.emissiveUvSet, prim.occlusionStrength,
                                     (prim.occlusionTexIndex >= 0) ? 1.0f : 0.0f, 0.0f);
-            bgfx::setUniform(uUvSets, glm::value_ptr(uvSets));
-            bgfx::setUniform(uUvSets2, glm::value_ptr(uvSets2));
             const glm::vec4 emissiveFactor(prim.emissiveFactor, 0.0f);
-
-            bgfx::setUniform(uBaseColorFactor, glm::value_ptr(prim.baseColorFactor));
-            bgfx::setUniform(uPbrFactors, glm::value_ptr(pbrFactors));
-            bgfx::setUniform(uEmissiveFactor, glm::value_ptr(emissiveFactor));
-            bgfx::setUniform(uSunDirIntensity, glm::value_ptr(sunDirIntensity));
-            bgfx::setUniform(uSunColorAmbient, glm::value_ptr(sunColorAmbient));
-            bgfx::setUniform(uOv0Transform, glm::value_ptr(ov0Transform));
-            bgfx::setUniform(uOv1Transform, glm::value_ptr(ov1Transform));
-            bgfx::setUniform(uOverlayFlags, glm::value_ptr(ovFlags));
-            bgfx::setUniform(uCameraUp, glm::value_ptr(camLocalUp));
-
             const glm::vec4 materialFlags(prim.alphaCutoff, prim.unlit ? 1.0f : 0.0f,
                                           prim.alphaBlend ? 1.0f : 0.0f, 0.0f);
-            bgfx::setUniform(uMaterialFlags, glm::value_ptr(materialFlags));
+            const glm::vec4 globeParams(translucency.frontFaceAlpha, translucency.backFaceAlpha,
+                                        cameraUnderground ? 1.0f : 0.0f, blended ? 1.0f : 0.0f);
 
+            const bool alphaBlended = prim.alphaBlend || blended;
             uint64_t state =
                 BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | bgfxContext.depthTestState() | BGFX_STATE_MSAA;
-            state |= prim.alphaBlend ? BGFX_STATE_BLEND_ALPHA : BGFX_STATE_WRITE_Z;
+            if (alphaBlended) {
+                state |= BGFX_STATE_BLEND_ALPHA;
+            }
+            // A translucent globe leaves the depth buffer alone, so what is
+            // below it shows; otherwise it hides it as any surface does.
+            if (!(prim.alphaBlend || (blended && translucency.enabled))) {
+                state |= BGFX_STATE_WRITE_Z;
+            }
 
             switch (prim.topology) {
                 case PrimitiveTopology::LineList:
@@ -1071,19 +1272,70 @@ bool GlobeViewer::Impl::renderFrame() {
                     break;
             }
 
-            if (!prim.doubleSided && prim.topology == PrimitiveTopology::TriangleList) {
+            // The underside of the globe is drawn too (translucent, underground).
+            if (!prim.doubleSided && !blended && prim.topology == PrimitiveTopology::TriangleList) {
                 const double det = glm::determinant(glm::dmat3(prim.modelToEcef));
                 state |= (det < 0.0) ? BGFX_STATE_CULL_CCW : BGFX_STATE_CULL_CW;
             }
 
-            bgfx::setState(state);
-            if (prim.alphaBlend) {
-                const float distance = glm::length(glm::vec3(modelRteFloat[3]));
-                bgfx::submit(kBlendView, tileProgram, static_cast<uint32_t>(distance));
-            } else {
-                bgfx::submit(kMainView, tileProgram);
+            for (const double wrap : wraps) {
+                glm::mat4 transforms[2] = {modelRteFloat, glm::mat4(1.0f)};
+                uint16_t transformCount = 1;
+                if (isModel && scene.showsMap()) {
+                    transforms[1]  = glm::mat4(rigidMapModel(prim.modelToEcef, wrap));
+                    transformCount = 2;
+                }
+                bgfx::setTransform(transforms, transformCount);
+                bgfx::setVertexBuffer(0, prim.vbh);
+                bgfx::setVertexBuffer(1, prim.mapVbh);
+                if (bgfx::isValid(prim.ibh)) {
+                    bgfx::setIndexBuffer(prim.ibh);
+                }
+
+                bgfx::setTexture(0, uTexColor, resolveTex(prim.baseColorTexIndex, whiteTex));
+                bgfx::setTexture(1, uTexMR, resolveTex(prim.metallicRoughnessTexIndex, whiteTex));
+                bgfx::setTexture(2, uTexNorm, resolveTex(prim.normalTexIndex, normalTex));
+                bgfx::setTexture(3, uTexEmis, resolveTex(prim.emissiveTexIndex, whiteTex));
+                bgfx::setTexture(4, uTexOv0, ov0.active ? ov0.texture : whiteTex);
+                bgfx::setTexture(5, uTexOv1, ov1.active ? ov1.texture : whiteTex);
+                bgfx::setTexture(6, uTexOcc, resolveTex(prim.occlusionTexIndex, whiteTex));
+
+                bgfx::setUniform(uUvSets, glm::value_ptr(uvSets));
+                bgfx::setUniform(uUvSets2, glm::value_ptr(uvSets2));
+                bgfx::setUniform(uBaseColorFactor, glm::value_ptr(prim.baseColorFactor));
+                bgfx::setUniform(uPbrFactors, glm::value_ptr(pbrFactors));
+                bgfx::setUniform(uEmissiveFactor, glm::value_ptr(emissiveFactor));
+                bgfx::setUniform(uSunDirIntensity, glm::value_ptr(sunDirIntensity));
+                bgfx::setUniform(uSunColorAmbient, glm::value_ptr(sunColorAmbient));
+                bgfx::setUniform(uOv0Transform, glm::value_ptr(ov0Transform));
+                bgfx::setUniform(uOv1Transform, glm::value_ptr(ov1Transform));
+                bgfx::setUniform(uOverlayFlags, glm::value_ptr(ovFlags));
+                bgfx::setUniform(uCameraUp, glm::value_ptr(camLocalUp));
+                bgfx::setUniform(uMaterialFlags, glm::value_ptr(materialFlags));
+                bgfx::setUniform(uGlobeParams, glm::value_ptr(globeParams));
+                bgfx::setUniform(uGlobeFade, glm::value_ptr(globeFade));
+                bgfx::setUniform(uUndergroundColor, glm::value_ptr(undergroundColor));
+                bgfx::setUniform(uUndergroundFade, glm::value_ptr(undergroundFade));
+                sceneUniforms.set(scene);
+                // x, y: the primitive's origin on the map relative to the camera's;
+                // w: it is a rigid model (placed by the second transform).
+                const glm::vec4 mapOffset(static_cast<float>(prim.mapOrigin.x + wrap - scene.eyeMap.x),
+                                          static_cast<float>(prim.mapOrigin.y - scene.eyeMap.y), 0.0f,
+                                          isModel ? 1.0f : 0.0f);
+                bgfx::setUniform(uMapOffset, glm::value_ptr(mapOffset));
+
+                bgfx::setState(state);
+                if (alphaBlended) {
+                    const double distance = scene.mapDominates()
+                                                ? glm::length(glm::dvec3(prim.mapOrigin.x + wrap - scene.eyeMap.x,
+                                                                         prim.mapOrigin.y - scene.eyeMap.y, scene.eyeMap.z))
+                                                : static_cast<double>(glm::length(glm::vec3(modelRteFloat[3])));
+                    bgfx::submit(kBlendView, tileProgram, static_cast<uint32_t>(distance));
+                } else {
+                    bgfx::submit(kMainView, tileProgram);
+                }
+                ++drawCalls;
             }
-            ++drawCalls;
         }
     };
 
@@ -1130,7 +1382,7 @@ bool GlobeViewer::Impl::renderFrame() {
             }
 
             ++renderedTiles;
-            drawResources(pResources);
+            drawResources(pResources, false);
         }
     }
 
@@ -1149,9 +1401,9 @@ bool GlobeViewer::Impl::renderFrame() {
             return distance ? std::optional<double>(kTop - *distance) : std::nullopt;
         },
         groundVersion);
-    entityRenderer.render(kVectorView, camera, viewportW, viewportH, width, height);
+    entityRenderer.render(kVectorView, camera, viewportW, viewportH, width, height, scene);
     for (const BgfxTileRenderResources* pModel : entityRenderer.modelsToDraw()) {
-        drawResources(pModel);
+        drawResources(pModel, true);
     }
 
     // HUD overlay via bgfx debug text.
@@ -1164,6 +1416,14 @@ bool GlobeViewer::Impl::renderFrame() {
                         camera.getAltitudeMeters(), camera.getNearPlane(), camera.getFarPlane(),
                         tileset ? tileset->getOptions().maximumScreenSpaceError
                                 : config.quality.maximumScreenSpaceError);
+    if (camera.getSceneMode() != SceneMode::Scene3D || morph.isMorphing() || config.scene.terrainExaggeration != 1.0) {
+        static const char* const kModes[] = {"3D", "2D", "Columbus view"};
+        bgfx::dbgTextPrintf(0, 8, 0x0e, "Scene: %s%s | morph %.0f%% | %s | exaggeration x%g",
+                            kModes[static_cast<int>(morph.mode())], morph.isMorphing() ? " (morphing)" : "",
+                            morph.morphTime() * 100.0,
+                            projection.type() == MapProjectionType::WebMercator ? "Web Mercator" : "Geographic",
+                            config.scene.terrainExaggeration);
+    }
     if (lastPick.hit) {
         bgfx::dbgTextPrintf(
             0, 2, 0x0a, "Pick [%s]: Lat %.5f, Lon %.5f, H %.1fm | FeatureID: %lld | Props: %zu",
@@ -1221,6 +1481,9 @@ bool GlobeViewer::Impl::renderFrame() {
         add(ControlAction::ClockSlower, "Slower");
         add(ControlAction::ClockReverse, "Reverse");
         add(ControlAction::ToggleTracking, "Track");
+        add(ControlAction::SceneMode3D, "3D");
+        add(ControlAction::SceneMode2D, "2D");
+        add(ControlAction::SceneModeColumbus, "Columbus");
         add(ControlAction::Quit, "Quit");
         bgfx::dbgTextPrintf(0, 3, 0x08, "%s", help.c_str());
 
@@ -1299,7 +1562,130 @@ bool GlobeViewer::Impl::renderFrame() {
     return true;
 }
 
+// Picks on the flat map (2D and Columbus view): the cursor's ray is cast into
+// map coordinates, the terrain under it is found by intersecting that ray with
+// the plane at the (exaggerated) height of the ground, a few times over, and
+// the tile and entity picks are made where it lands.
+PickResult GlobeViewer::Impl::pickAtMap(double mouseX, double mouseY, uint32_t viewportW, uint32_t viewportH) {
+    const SceneMode mode        = camera.getSceneMode();
+    const double heightScale    = mode == SceneMode::Scene2D ? 0.0 : 1.0;
+    const double worldWidth     = projection.worldWidth();
+    const double exaggeration   = std::max(0.0, config.scene.terrainExaggeration);
+    const double relativeHeight = config.scene.terrainExaggerationRelativeHeight;
+    const auto exaggerate       = [&](double h) { return relativeHeight + (h - relativeHeight) * exaggeration; };
+
+    glm::dvec3 origin, direction;
+    camera.screenToRayMap(mouseX, mouseY, viewportW, viewportH, origin, direction);
+
+    // Height of the tiles at a longitude / latitude (radians), if any are loaded.
+    const auto groundAt = [&](double lonRad, double latRad) -> std::optional<double> {
+        if (lastRenderedTiles.empty()) {
+            return std::nullopt;
+        }
+        constexpr double kTop = 12000.0;
+        const glm::dvec3 start = projection.ellipsoid().cartographicToCartesian(
+            CesiumGeospatial::Cartographic(lonRad, latRad, kTop));
+        const auto distance =
+            TilePicker::castRay(start, -projection.ellipsoid().geodeticSurfaceNormal(start), lastRenderedTiles);
+        return distance ? std::optional<double>(kTop - *distance) : std::nullopt;
+    };
+
+    PickResult result;
+    double planeZ = exaggerate(camera.getGroundHeight()) * heightScale;
+    glm::dvec3 point(0.0);
+    bool found = false;
+    for (int iteration = 0; iteration < 6 && std::abs(direction.z) > 1e-9; ++iteration) {
+        const double t = (planeZ - origin.z) / direction.z;
+        if (!(t > 0.0)) {
+            found = false;
+            break;
+        }
+        point = origin + direction * t;
+        found = true;
+        if (mode == SceneMode::Scene2D) {
+            break;
+        }
+        glm::dvec3 wrapped = point;
+        wrapped.x -= worldWidth * std::round(point.x / worldWidth);
+        const CesiumGeospatial::Cartographic carto = projection.unproject(wrapped);
+        const double h = groundAt(carto.longitude, carto.latitude).value_or(0.0);
+        const double next = exaggerate(h) * heightScale;
+        if (std::abs(next - planeZ) < 0.01) {
+            planeZ = next;
+            break;
+        }
+        planeZ = next;
+    }
+    // The world copy the cursor is on: bring everything back to the first one.
+    const double shift = found ? -worldWidth * std::round(point.x / worldWidth) : 0.0;
+
+    if (found) {
+        glm::dvec3 wrapped = point;
+        wrapped.x += shift;
+        const CesiumGeospatial::Cartographic carto = projection.unproject(wrapped);
+        // A vertical ray through the spot: which tile, which feature.
+        constexpr double kTop = 12000.0;
+        const glm::dvec3 start = projection.ellipsoid().cartographicToCartesian(
+            CesiumGeospatial::Cartographic(carto.longitude, carto.latitude, kTop));
+        result = TilePicker::pickRay(start, -projection.ellipsoid().geodeticSurfaceNormal(start), lastRenderedTiles);
+    }
+
+    // Entities are tested on the map too: their shapes moved onto it.
+    GlobeCamera mapCamera = camera.mapSpaceView();
+    std::vector<EntityPickShape> shapes = entityRenderer.pickShapes();
+    for (EntityPickShape& shape : shapes) {
+        for (glm::dvec3& p : shape.points) {
+            const auto carto = projection.ellipsoid().cartesianToCartographic(p);
+            if (!carto) {
+                continue;
+            }
+            glm::dvec3 map = projection.project(*carto);
+            map.z          = exaggerate(carto->height) * heightScale;
+            // The copy of the world nearest to where the cursor points.
+            map.x += worldWidth * std::round((point.x - map.x) / worldWidth);
+            p = map;
+        }
+    }
+    const auto hit = EntityPicker::pick(mapCamera, mouseX, mouseY, viewportW, viewportH, shapes);
+    if (!hit) {
+        return result;
+    }
+    const double tileDistance = found && result.hit && result.hitGeometry ? glm::length(point - origin)
+                                                                           : std::numeric_limits<double>::infinity();
+    if (hit->distanceMeters > tileDistance * 1.002 + 2.0) {
+        return result;
+    }
+    result.hit         = true;
+    result.hitGeometry = true;
+    result.pTile       = nullptr;
+    result.featureId   = -1;
+    {
+        const CesiumGeospatial::Cartographic carto = projection.unproject(hit->positionEcef);
+        const double height = heightScale > 0.0 && exaggeration > 0.0
+                                  ? relativeHeight + (hit->positionEcef.z / heightScale - relativeHeight) / exaggeration
+                                  : groundAt(carto.longitude, carto.latitude).value_or(0.0);
+        result.positionEcef = projection.ellipsoid().cartographicToCartesian(
+            CesiumGeospatial::Cartographic(carto.longitude, carto.latitude, height));
+        result.longitudeDeg = std::remainder(carto.longitude, 2.0 * 3.14159265358979323846) / kDegToRad;
+        result.latitudeDeg  = carto.latitude / kDegToRad;
+        result.heightMeters = height;
+    }
+    result.entityId = hit->id;
+    result.metadata.clear();
+    if (const auto entity = entityManager.getEntity(hit->id)) {
+        result.entityName = entity->name;
+        result.metadata   = entity->properties;
+        if (!entity->description.empty()) {
+            result.metadata.emplace_back("description", entity->description);
+        }
+    }
+    return result;
+}
+
 PickResult GlobeViewer::Impl::pickAt(double mouseX, double mouseY, uint32_t viewportW, uint32_t viewportH) {
+    if (camera.getSceneMode() != SceneMode::Scene3D) {
+        return pickAtMap(mouseX, mouseY, viewportW, viewportH);
+    }
     PickResult result = TilePicker::pick(camera, mouseX, mouseY, viewportW, viewportH, lastRenderedTiles);
     const auto hit = EntityPicker::pick(camera, mouseX, mouseY, viewportW, viewportH, entityRenderer.pickShapes());
     if (!hit) {
@@ -1365,6 +1751,12 @@ void GlobeViewer::Impl::shutdown() {
             h = BGFX_INVALID_HANDLE;
         }
     };
+    sceneUniforms.destroy();
+    destroyUniform(uUndergroundFade);
+    destroyUniform(uUndergroundColor);
+    destroyUniform(uGlobeFade);
+    destroyUniform(uGlobeParams);
+    destroyUniform(uMapOffset);
     destroyUniform(uMaterialFlags);
     destroyUniform(uUvSets2);
     destroyUniform(uUvSets);
@@ -1510,6 +1902,40 @@ bool GlobeViewer::setSource(const DataSourceSettings& source) {
 
 bool GlobeViewer::setLighting(const LightingSettings& lighting) {
     return change([&](GlobeViewerConfig& c) { c.lighting = lighting; });
+}
+
+bool GlobeViewer::setScene(const SceneSettings& scene) {
+    return change([&](GlobeViewerConfig& c) { c.scene = scene; });
+}
+
+bool GlobeViewer::setSceneMode(SceneMode mode, double morphDurationSeconds) {
+    {
+        std::lock_guard<std::mutex> lock(_impl->mutex);
+        _impl->pendingMorphSeconds = morphDurationSeconds;
+    }
+    return change([&](GlobeViewerConfig& c) { c.scene.mode = mode; });
+}
+
+SceneMode GlobeViewer::sceneMode() const {
+    std::lock_guard<std::mutex> lock(_impl->mutex);
+    return _impl->pendingConfig ? _impl->pendingConfig->scene.mode : _impl->config.scene.mode;
+}
+
+double GlobeViewer::sceneMorphTime() const { return _impl->morphProgress.load(); }
+
+bool GlobeViewer::setTerrainExaggeration(double scale, double relativeHeightMeters) {
+    return change([&](GlobeViewerConfig& c) {
+        c.scene.terrainExaggeration               = std::max(0.0, scale);
+        c.scene.terrainExaggerationRelativeHeight = relativeHeightMeters;
+    });
+}
+
+bool GlobeViewer::setGlobeTranslucency(const GlobeTranslucencySettings& translucency) {
+    return change([&](GlobeViewerConfig& c) { c.scene.globeTranslucency = translucency; });
+}
+
+bool GlobeViewer::setUndergroundInspection(bool enabled) {
+    return change([&](GlobeViewerConfig& c) { c.scene.undergroundInspection = enabled; });
 }
 
 bool GlobeViewer::setScreenshot(const ScreenshotSettings& screenshot) {

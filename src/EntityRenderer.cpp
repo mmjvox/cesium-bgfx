@@ -1,4 +1,5 @@
 #include "EntityRenderer.h"
+#include "SceneUniforms.h"
 
 #include "FontAtlas.h"
 
@@ -47,6 +48,13 @@ struct VecVertex {
     uint32_t abgr;
 };
 
+// Second vertex stream of a chunk: the vertex (and, for lines, the other end of
+// the segment) on the flat map, relative to the chunk's map origin.
+struct MapVertex {
+    float x, y, h;
+    float ox, oy, oh;
+};
+
 enum class Kind : int { Fill = 0, Line = 1, Sprite = 2, Text = 3 };
 
 struct Chunk {
@@ -54,12 +62,15 @@ struct Chunk {
     // GPU
     bgfx::VertexBufferHandle vbh = BGFX_INVALID_HANDLE;
     bgfx::IndexBufferHandle ibh  = BGFX_INVALID_HANDLE; // fills only; quads use the shared buffer
+    bgfx::VertexBufferHandle mapVbh = BGFX_INVALID_HANDLE;
     uint32_t indexCount          = 0;
     // CPU data until uploaded
     std::vector<VecVertex> vertices;
     std::vector<uint16_t> indices;
     // Draw state
     glm::dvec3 center{0.0};
+    glm::dvec3 mapOrigin{0.0}; // `center` on the map: x, y, height
+    glm::vec3 up{0.0f, 0.0f, 1.0f}; // surface normal at `center`
     glm::vec4 tint{1.0f};
     glm::vec4 color2{0.0f};
     float width = 1.0f;   // line width (px)
@@ -264,6 +275,10 @@ struct EntityRenderer::Impl {
     bgfx::UniformHandle uTint = BGFX_INVALID_HANDLE, uColor2 = BGFX_INVALID_HANDLE, uTex = BGFX_INVALID_HANDLE;
     bgfx::IndexBufferHandle quadIndexBuffer = BGFX_INVALID_HANDLE;
     bgfx::VertexLayout layout;
+    bgfx::VertexLayout mapLayout;
+    SceneUniforms sceneUniforms;
+    bgfx::UniformHandle uMapOffset = BGFX_INVALID_HANDLE, uChunkUp = BGFX_INVALID_HANDLE;
+    MapProjection projection;
 
     FontAtlas font;
     bgfx::TextureHandle fontTexture = BGFX_INVALID_HANDLE;
@@ -296,7 +311,10 @@ struct EntityRenderer::Impl {
     std::vector<glm::dvec3> pathPoints;
     std::vector<float> pathAlpha;
     std::vector<VecVertex> pathVertices;
+    std::vector<MapVertex> pathMapVertices;
     struct PathGroup {
+        glm::dvec3 mapOrigin{0.0};
+        glm::vec3 up{0.0f, 0.0f, 1.0f};
         glm::dvec3 center;
         uint32_t firstVertex, vertexCount;
     };
@@ -412,6 +430,57 @@ struct EntityRenderer::Impl {
         }
     }
 
+    // ---- the flat map ---------------------------------------------------------
+    // A point as map x, y relative to `origin` (the short way round the world)
+    // and its height relative to the origin's.
+    glm::vec3 toMapLocal(const glm::dvec3& ecef, const glm::dvec3& origin) const {
+        const auto carto = projection.ellipsoid().cartesianToCartographic(ecef);
+        if (!carto) {
+            return glm::vec3(0.0f);
+        }
+        const glm::dvec3 map = projection.project(*carto);
+        double dx            = map.x - origin.x;
+        dx -= projection.worldWidth() * std::round(dx / projection.worldWidth());
+        return glm::vec3(static_cast<float>(dx), static_cast<float>(map.y - origin.y), static_cast<float>(map.z - origin.z));
+    }
+
+    // Where a point is on the map (x, y, height) and the surface normal there.
+    void mapOriginOf(const glm::dvec3& ecef, glm::dvec3& origin, glm::vec3& up) const {
+        const auto carto = projection.ellipsoid().cartesianToCartographic(ecef);
+        if (!carto) {
+            origin = glm::dvec3(0.0);
+            up     = glm::vec3(0.0f, 0.0f, 1.0f);
+            return;
+        }
+        origin = projection.project(*carto);
+        up     = glm::vec3(projection.ellipsoid().geodeticSurfaceNormal(ecef));
+    }
+
+    // The map stream for a chunk about to be uploaded; also sets its map origin.
+    std::vector<MapVertex> buildMapStream(Chunk& chunk) const {
+        mapOriginOf(chunk.center, chunk.mapOrigin, chunk.up);
+        std::vector<MapVertex> out(chunk.vertices.size(), MapVertex{0, 0, 0, 0, 0, 0});
+        const auto local = [&](const VecVertex& v) { return chunk.center + glm::dvec3(v.x, v.y, v.z); };
+        if (chunk.kind == Kind::Fill) {
+            for (size_t i = 0; i < out.size(); ++i) {
+                const glm::vec3 m = toMapLocal(local(chunk.vertices[i]), chunk.mapOrigin);
+                out[i]            = MapVertex{m.x, m.y, m.z, 0, 0, 0};
+            }
+        } else if (chunk.kind == Kind::Line) {
+            // Four corners per segment: the two ends, each twice.
+            for (size_t i = 0; i + 3 < out.size(); i += 4) {
+                const glm::vec3 a = toMapLocal(local(chunk.vertices[i]), chunk.mapOrigin);
+                const glm::vec3 b = toMapLocal(local(chunk.vertices[i + 2]), chunk.mapOrigin);
+                out[i]            = MapVertex{a.x, a.y, a.z, b.x, b.y, b.z};
+                out[i + 1]        = out[i];
+                out[i + 2]        = MapVertex{b.x, b.y, b.z, a.x, a.y, a.z};
+                out[i + 3]        = out[i + 2];
+            }
+        }
+        // Sprites and text sit at the chunk's origin: nothing to offset.
+        return out;
+    }
+
     // ---- GPU upload / destruction -------------------------------------------
     void upload(Chunk& chunk) {
         if (chunk.vertices.empty()) {
@@ -419,6 +488,9 @@ struct EntityRenderer::Impl {
         }
         chunk.vbh = bgfx::createVertexBuffer(
             bgfx::copy(chunk.vertices.data(), static_cast<uint32_t>(chunk.vertices.size() * sizeof(VecVertex))), layout);
+        const std::vector<MapVertex> mapVertices = buildMapStream(chunk);
+        chunk.mapVbh = bgfx::createVertexBuffer(
+            bgfx::copy(mapVertices.data(), static_cast<uint32_t>(mapVertices.size() * sizeof(MapVertex))), mapLayout);
         if (chunk.kind == Kind::Fill) {
             chunk.indexCount = static_cast<uint32_t>(chunk.indices.size());
             chunk.ibh = bgfx::createIndexBuffer(
@@ -436,6 +508,10 @@ struct EntityRenderer::Impl {
         if (bgfx::isValid(chunk.vbh)) {
             bgfx::destroy(chunk.vbh);
             chunk.vbh = BGFX_INVALID_HANDLE;
+        }
+        if (bgfx::isValid(chunk.mapVbh)) {
+            bgfx::destroy(chunk.mapVbh);
+            chunk.mapVbh = BGFX_INVALID_HANDLE;
         }
         if (bgfx::isValid(chunk.ibh)) {
             bgfx::destroy(chunk.ibh);
@@ -966,7 +1042,13 @@ struct EntityRenderer::Impl {
         glm::dvec3 eye;
         float fbW, fbH, focal, ratio, nearPlane;
         bgfx::TextureHandle white;
+        const SceneView* scene;
     };
+
+    static glm::vec4 mapOffsetUniform(const SceneView& scene, const glm::dvec3& mapOrigin, double wrapOffset) {
+        return glm::vec4(static_cast<float>(mapOrigin.x + wrapOffset - scene.eyeMap.x),
+                         static_cast<float>(mapOrigin.y - scene.eyeMap.y), static_cast<float>(mapOrigin.z), 0.0f);
+    }
 
     // Draws the entity's path around the current time as a screen-space-width
     // polyline in a transient vertex buffer (rebuilt every frame from the
@@ -1033,6 +1115,7 @@ struct EntityRenderer::Impl {
         }
 
         pathVertices.clear();
+        pathMapVertices.clear();
         pathGroups.clear();
         const size_t segments = pathPoints.size() - 1;
         for (size_t firstSeg = 0; firstSeg < segments; firstSeg += kLineGroupSegments) {
@@ -1040,7 +1123,12 @@ struct EntityRenderer::Impl {
             PathGroup group;
             group.center      = pathPoints[firstSeg];
             group.firstVertex = static_cast<uint32_t>(pathVertices.size());
-            double along      = 0.0;
+            if (f.scene->showsMap()) {
+                mapOriginOf(group.center, group.mapOrigin, group.up);
+            } else {
+                group.up = glm::vec3(glm::normalize(group.center));
+            }
+            double along = 0.0;
             for (size_t i = firstSeg; i < lastSeg; ++i) {
                 const glm::dvec3 pa = pathPoints[i] - group.center;
                 const glm::dvec3 pb = pathPoints[i + 1] - group.center;
@@ -1059,6 +1147,14 @@ struct EntityRenderer::Impl {
                 pathVertices.push_back(make(pb, pa, 1.0f, along + len, cb));
                 pathVertices.push_back(make(pb, pa, -1.0f, along + len, cb));
                 along += len;
+                MapVertex ma{}, mb{};
+                if (f.scene->showsMap()) {
+                    const glm::vec3 a = toMapLocal(pathPoints[i], group.mapOrigin);
+                    const glm::vec3 b = toMapLocal(pathPoints[i + 1], group.mapOrigin);
+                    ma                = MapVertex{a.x, a.y, a.z, b.x, b.y, b.z};
+                    mb                = MapVertex{b.x, b.y, b.z, a.x, a.y, a.z};
+                }
+                pathMapVertices.insert(pathMapVertices.end(), {ma, ma, mb, mb});
             }
             group.vertexCount = static_cast<uint32_t>(pathVertices.size()) - group.firstVertex;
             pathGroups.push_back(group);
@@ -1068,9 +1164,15 @@ struct EntityRenderer::Impl {
         if (bgfx::getAvailTransientVertexBuffer(total, layout) < total) {
             return; // out of transient memory this frame
         }
+        if (bgfx::getAvailTransientVertexBuffer(total, mapLayout) < total) {
+            return;
+        }
         bgfx::TransientVertexBuffer tvb;
         bgfx::allocTransientVertexBuffer(&tvb, total, layout);
         std::memcpy(tvb.data, pathVertices.data(), static_cast<size_t>(total) * sizeof(VecVertex));
+        bgfx::TransientVertexBuffer tvbMap;
+        bgfx::allocTransientVertexBuffer(&tvbMap, total, mapLayout);
+        std::memcpy(tvbMap.data, pathMapVertices.data(), static_cast<size_t>(total) * sizeof(MapVertex));
 
         const float glow = pg.style == LineStyle::Glow ? std::max(0.25f, pg.glowPower) : 0.0f;
         const glm::vec4 tint = pg.color.vec();
@@ -1078,23 +1180,33 @@ struct EntityRenderer::Impl {
         const glm::vec4 p1(pg.widthPixels * f.ratio, 0.0f, glow, f.nearPlane);
         const glm::vec4 p2(f.focal, 0.0f, 0.0f, 1.0f); // w: tight caps, the path is many short segments
         const glm::vec4 zero(0.0f);
+        const std::vector<double> single{0.0};
+        const std::vector<double>& offsets = f.scene->showsMap() ? f.scene->wrapOffsets : single;
         for (const PathGroup& group : pathGroups) {
             glm::dmat4 model(1.0);
             model[3] = glm::dvec4(group.center - f.eye, 1.0);
             const glm::mat4 modelF(model);
-            bgfx::setTransform(glm::value_ptr(modelF));
-            bgfx::setVertexBuffer(0, &tvb, group.firstVertex, group.vertexCount);
-            bgfx::setIndexBuffer(quadIndexBuffer, 0, group.vertexCount / 4 * 6);
-            bgfx::setUniform(uParams0, glm::value_ptr(p0));
-            bgfx::setUniform(uParams1, glm::value_ptr(p1));
-            bgfx::setUniform(uParams2, glm::value_ptr(p2));
-            bgfx::setUniform(uTint, glm::value_ptr(tint));
-            bgfx::setUniform(uColor2, glm::value_ptr(zero));
-            bgfx::setTexture(0, uTex, f.white);
-            bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | context->depthTestState(true) |
-                           BGFX_STATE_BLEND_ALPHA | BGFX_STATE_MSAA);
-            bgfx::submit(f.view, program);
-            ++stats.drawCalls;
+            const glm::vec4 chunkUp(group.up, 0.0f);
+            for (const double wrap : offsets) {
+                bgfx::setTransform(glm::value_ptr(modelF));
+                bgfx::setVertexBuffer(0, &tvb, group.firstVertex, group.vertexCount);
+                bgfx::setVertexBuffer(1, &tvbMap, group.firstVertex, group.vertexCount);
+                bgfx::setIndexBuffer(quadIndexBuffer, 0, group.vertexCount / 4 * 6);
+                bgfx::setUniform(uParams0, glm::value_ptr(p0));
+                bgfx::setUniform(uParams1, glm::value_ptr(p1));
+                bgfx::setUniform(uParams2, glm::value_ptr(p2));
+                bgfx::setUniform(uTint, glm::value_ptr(tint));
+                bgfx::setUniform(uColor2, glm::value_ptr(zero));
+                sceneUniforms.set(*f.scene);
+                const glm::vec4 mapOffset = mapOffsetUniform(*f.scene, group.mapOrigin, wrap);
+                bgfx::setUniform(uMapOffset, glm::value_ptr(mapOffset));
+                bgfx::setUniform(uChunkUp, glm::value_ptr(chunkUp));
+                bgfx::setTexture(0, uTex, f.white);
+                bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | context->depthTestState(true) |
+                               BGFX_STATE_BLEND_ALPHA | BGFX_STATE_MSAA);
+                bgfx::submit(f.view, program);
+                ++stats.drawCalls;
+            }
         }
         ++stats.paths;
     }
@@ -1175,20 +1287,50 @@ struct EntityRenderer::Impl {
 
         // The emitter's East-North-Up frame, relative to the eye.
         const glm::dvec3 origin = gpu.anchor + enu * pg.offset;
-        glm::dmat4 model(1.0);
-        model[0] = glm::dvec4(enu[0], 0.0);
-        model[1] = glm::dvec4(enu[1], 0.0);
-        model[2] = glm::dvec4(enu[2], 0.0);
-        model[3] = glm::dvec4(origin - f.eye, 1.0);
-        const glm::mat4 modelF(model);
-        bgfx::setTransform(glm::value_ptr(modelF));
-        bgfx::setVertexBuffer(0, particleVbh, 0, N * 4);
-        bgfx::setIndexBuffer(quadIndexBuffer, 0, N * 6);
-        bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | context->depthTestState(true) |
-                       (pg.blend == ParticleBlend::Additive ? BGFX_STATE_BLEND_ADD : BGFX_STATE_BLEND_ALPHA) |
-                       BGFX_STATE_MSAA);
-        bgfx::submit(f.view, particleProgram);
-        ++stats.drawCalls;
+        const SceneView& scene  = *f.scene;
+        const glm::dvec3 up3    = glm::normalize(glm::dvec3(enu[2]));
+        glm::dmat4 globeModel(1.0);
+        if (scene.showsGlobe()) {
+            globeModel[0] = glm::dvec4(enu[0], 0.0);
+            globeModel[1] = glm::dvec4(enu[1], 0.0);
+            globeModel[2] = glm::dvec4(enu[2], 0.0);
+            const auto carto = projection.ellipsoid().cartesianToCartographic(origin);
+            const double lift = carto ? (scene.exaggeration - 1.0) * (carto->height - scene.exaggerationRelativeHeight) : 0.0;
+            globeModel[3] = glm::dvec4(origin - f.eye + up3 * lift, 1.0);
+        }
+        // The emitter is a rigid object: on the map its East-North-Up frame is the
+        // map's x, y, z (the renderer's axes Y, Z, X). The two frames are blended.
+        glm::dmat4 mapModel(1.0);
+        if (scene.showsMap()) {
+            mapModel[0] = glm::dvec4(0.0, 1.0, 0.0, 0.0);
+            mapModel[1] = glm::dvec4(0.0, 0.0, 1.0, 0.0);
+            mapModel[2] = glm::dvec4(1.0, 0.0, 0.0, 0.0);
+        }
+        const std::vector<double> single{0.0};
+        const std::vector<double>& offsets = scene.showsMap() ? scene.wrapOffsets : single;
+        for (const double wrap : offsets) {
+            if (scene.showsMap()) {
+                glm::dvec3 mapOrigin(0.0);
+                glm::vec3 unusedUp;
+                mapOriginOf(origin, mapOrigin, unusedUp);
+                const double z = scene.exaggerate(mapOrigin.z) * scene.heightScale - scene.eyeMap.z;
+                mapModel[3]    = glm::dvec4(z, mapOrigin.x + wrap - scene.eyeMap.x, mapOrigin.y - scene.eyeMap.y, 1.0);
+            }
+            glm::dmat4 model(1.0);
+            const double w = scene.globeBlend;
+            for (int c = 0; c < 4; ++c) {
+                model[c] = globeModel[c] * (1.0 - w) + mapModel[c] * w;
+            }
+            const glm::mat4 modelF(model);
+            bgfx::setTransform(glm::value_ptr(modelF));
+            bgfx::setVertexBuffer(0, particleVbh, 0, N * 4);
+            bgfx::setIndexBuffer(quadIndexBuffer, 0, N * 6);
+            bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | context->depthTestState(true) |
+                           (pg.blend == ParticleBlend::Additive ? BGFX_STATE_BLEND_ADD : BGFX_STATE_BLEND_ALPHA) |
+                           BGFX_STATE_MSAA);
+            bgfx::submit(f.view, particleProgram);
+            ++stats.drawCalls;
+        }
         ++stats.particleSystems;
         stats.particlesPooled += N;
     }
@@ -1235,6 +1377,14 @@ bool EntityRenderer::init(const BgfxContext& context, BgfxPrepareRendererResourc
         .add(bgfx::Attrib::Color0, 4, bgfx::AttribType::Uint8, true)
         .end();
 
+    s.mapLayout.begin()
+        .add(bgfx::Attrib::TexCoord5, 3, bgfx::AttribType::Float)
+        .add(bgfx::Attrib::TexCoord6, 3, bgfx::AttribType::Float)
+        .end();
+    s.projection = prepare.mapProjection();
+    s.sceneUniforms.create();
+    s.uMapOffset = bgfx::createUniform("u_mapOffset", bgfx::UniformType::Vec4);
+    s.uChunkUp   = bgfx::createUniform("u_chunkUp", bgfx::UniformType::Vec4);
     s.uParams0 = bgfx::createUniform("u_vecParams0", bgfx::UniformType::Vec4);
     s.uParams1 = bgfx::createUniform("u_vecParams1", bgfx::UniformType::Vec4);
     s.uParams2 = bgfx::createUniform("u_vecParams2", bgfx::UniformType::Vec4);
@@ -1315,7 +1465,8 @@ void EntityRenderer::shutdown() {
         bgfx::destroy(s.quadIndexBuffer);
         s.quadIndexBuffer = BGFX_INVALID_HANDLE;
     }
-    for (bgfx::UniformHandle* u : {&s.uParams0, &s.uParams1, &s.uParams2, &s.uTint, &s.uColor2, &s.uTex}) {
+    s.sceneUniforms.destroy();
+    for (bgfx::UniformHandle* u : {&s.uParams0, &s.uParams1, &s.uParams2, &s.uTint, &s.uColor2, &s.uTex, &s.uMapOffset, &s.uChunkUp}) {
         if (bgfx::isValid(*u)) {
             bgfx::destroy(*u);
             *u = BGFX_INVALID_HANDLE;
@@ -1435,7 +1586,7 @@ void EntityRenderer::update(const EntityManager& manager, const HeightSampler& s
 }
 
 void EntityRenderer::render(bgfx::ViewId view, const GlobeCamera& camera, uint32_t windowWidth, uint32_t windowHeight,
-                            uint32_t framebufferWidth, uint32_t framebufferHeight) {
+                            uint32_t framebufferWidth, uint32_t framebufferHeight, const SceneView& scene) {
     Impl& s = *_impl;
     s.modelsToDraw.clear();
     s.stats.drawCalls = 0;
@@ -1443,6 +1594,7 @@ void EntityRenderer::render(bgfx::ViewId view, const GlobeCamera& camera, uint32
         return;
     }
     const glm::dvec3 eye = camera.getPositionEcef();
+    const bool onMap     = scene.mapDominates();
     const double ratio   = static_cast<double>(framebufferWidth) / static_cast<double>(std::max(1u, windowWidth));
     const auto fbW       = static_cast<float>(framebufferWidth);
     const auto fbH       = static_cast<float>(framebufferHeight);
@@ -1517,17 +1669,44 @@ void EntityRenderer::render(bgfx::ViewId view, const GlobeCamera& camera, uint32
         for (Chunk& chunk : gpu.chunks) {
             if (gpu.dynamic && chunk.isPoint) {
                 chunk.center = gpu.anchor;
+                if (scene.showsMap()) {
+                    s.mapOriginOf(chunk.center, chunk.mapOrigin, chunk.up);
+                } else {
+                    chunk.up = glm::vec3(glm::normalize(chunk.center));
+                }
                 if (chunk.shapeSlot >= 0) {
                     s.shapes[gpu.shapeBase + static_cast<size_t>(chunk.shapeSlot)].points[0] = gpu.anchor;
                 }
             }
-            chunk.hidden   = false;
-            chunk.distance = glm::length(chunk.center - eye);
+            chunk.hidden = false;
+            // The point on the map, where the map is what is on screen.
+            const glm::dvec3 onMapPoint(chunk.mapOrigin.x, chunk.mapOrigin.y,
+                                        scene.exaggerate(chunk.mapOrigin.z) * scene.heightScale);
+            chunk.distance = onMap ? glm::length(onMapPoint - scene.eyeMap) : glm::length(chunk.center - eye);
             if (chunk.isPoint) {
                 glm::dvec2 px;
                 double depth = 0.0;
-                if (horizonOccluded(eye, chunk.center) ||
-                    !vectormath::projectToPixels(camera, chunk.center, windowWidth, windowHeight, px, &depth)) {
+                bool visible;
+                if (onMap) {
+                    const GlobeCamera::MapPose pose = camera.getMapPose();
+                    const glm::dvec3 v              = onMapPoint - pose.position;
+                    const double z                  = glm::dot(v, pose.forward);
+                    visible                         = z > 1e-6;
+                    if (visible) {
+                        const double w        = static_cast<double>(std::max(1u, windowWidth));
+                        const double h        = static_cast<double>(std::max(1u, windowHeight));
+                        const double tanHalfY = std::tan(camera.getVerticalFovRad() * 0.5);
+                        const glm::dvec3 right = glm::normalize(glm::cross(pose.forward, pose.up));
+                        const double ndcX     = glm::dot(v, right) / (z * tanHalfY * (w / h));
+                        const double ndcY     = glm::dot(v, pose.up) / (z * tanHalfY);
+                        px                    = glm::dvec2((ndcX * 0.5 + 0.5) * w, (0.5 - ndcY * 0.5) * h);
+                        depth                 = z;
+                    }
+                } else {
+                    visible = !(scene.showsMap() == false && horizonOccluded(eye, chunk.center)) &&
+                              vectormath::projectToPixels(camera, chunk.center, windowWidth, windowHeight, px, &depth);
+                }
+                if (!visible) {
                     chunk.hidden = true;
                 } else {
                     chunk.scale = static_cast<float>(chunk.scaleByDistance ? chunk.scaleByDistance->evaluate(chunk.distance) : 1.0);
@@ -1579,8 +1758,8 @@ void EntityRenderer::render(bgfx::ViewId view, const GlobeCamera& camera, uint32
 
     // Pass 2: draw (fills, lines, sprites, text: later kinds on top).
     const bgfx::TextureHandle white = s.prepare->getFallbackWhiteTexture();
-    const Impl::FrameParams frame{view, eye, fbW, fbH, focal, static_cast<float>(ratio),
-                                  static_cast<float>(camera.getNearPlane()), white};
+    const float nearPlane = static_cast<float>(scene.showsMap() ? scene.nearPlane : camera.getNearPlane());
+    const Impl::FrameParams frame{view, eye, fbW, fbH, focal, static_cast<float>(ratio), nearPlane, white, &scene};
     for (int k = 0; k < 4; ++k) {
         if (k == 2) {
             for (Impl::Gpu* gpu : s.activePaths) {
@@ -1591,18 +1770,11 @@ void EntityRenderer::render(bgfx::ViewId view, const GlobeCamera& camera, uint32
             glm::dmat4 model(1.0);
             model[3] = glm::dvec4(chunk->center - eye, 1.0);
             const glm::mat4 modelF(model);
-            bgfx::setTransform(glm::value_ptr(modelF));
-            bgfx::setVertexBuffer(0, chunk->vbh);
-            if (chunk->kind == Kind::Fill) {
-                bgfx::setIndexBuffer(chunk->ibh);
-            } else {
-                bgfx::setIndexBuffer(s.quadIndexBuffer, 0, chunk->indexCount);
-            }
 
             const float bias = chunk->biasBase + chunk->biasPerMeter * static_cast<float>(chunk->distance);
             const float r    = static_cast<float>(ratio);
             const glm::vec4 p0(static_cast<float>(k), bias, fbW, fbH);
-            glm::vec4 p1(0.0f, 0.0f, 0.0f, static_cast<float>(camera.getNearPlane()));
+            glm::vec4 p1(0.0f, 0.0f, 0.0f, nearPlane);
             if (chunk->kind == Kind::Line) {
                 p1.x = chunk->width * r;
                 p1.y = chunk->dash * r;
@@ -1611,11 +1783,7 @@ void EntityRenderer::render(bgfx::ViewId view, const GlobeCamera& camera, uint32
                 p1.x = chunk->scale * r;
             }
             const glm::vec4 p2(focal, chunk->outline, chunk->snap ? 1.0f : 0.0f, 0.0f);
-            bgfx::setUniform(s.uParams0, glm::value_ptr(p0));
-            bgfx::setUniform(s.uParams1, glm::value_ptr(p1));
-            bgfx::setUniform(s.uParams2, glm::value_ptr(p2));
-            bgfx::setUniform(s.uTint, glm::value_ptr(chunk->tint));
-            bgfx::setUniform(s.uColor2, glm::value_ptr(chunk->color2));
+            const glm::vec4 chunkUp(chunk->up, 0.0f);
 
             bgfx::TextureHandle texture = white;
             if (chunk->useFontAtlas && bgfx::isValid(s.fontTexture)) {
@@ -1626,11 +1794,34 @@ void EntityRenderer::render(bgfx::ViewId view, const GlobeCamera& camera, uint32
                     texture = it->second.texture;
                 }
             }
-            bgfx::setTexture(0, s.uTex, texture);
-            bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | s.context->depthTestState(true) |
-                           BGFX_STATE_BLEND_ALPHA | BGFX_STATE_MSAA);
-            bgfx::submit(view, s.program);
-            ++s.stats.drawCalls;
+
+            // The flat map repeats around the world: once per visible copy.
+            const std::vector<double> single{0.0};
+            const std::vector<double>& offsets = scene.showsMap() ? scene.wrapOffsets : single;
+            for (const double wrap : offsets) {
+                bgfx::setTransform(glm::value_ptr(modelF));
+                bgfx::setVertexBuffer(0, chunk->vbh);
+                bgfx::setVertexBuffer(1, chunk->mapVbh);
+                if (chunk->kind == Kind::Fill) {
+                    bgfx::setIndexBuffer(chunk->ibh);
+                } else {
+                    bgfx::setIndexBuffer(s.quadIndexBuffer, 0, chunk->indexCount);
+                }
+                bgfx::setUniform(s.uParams0, glm::value_ptr(p0));
+                bgfx::setUniform(s.uParams1, glm::value_ptr(p1));
+                bgfx::setUniform(s.uParams2, glm::value_ptr(p2));
+                bgfx::setUniform(s.uTint, glm::value_ptr(chunk->tint));
+                bgfx::setUniform(s.uColor2, glm::value_ptr(chunk->color2));
+                s.sceneUniforms.set(scene);
+                const glm::vec4 mapOffset = Impl::mapOffsetUniform(scene, chunk->mapOrigin, wrap);
+                bgfx::setUniform(s.uMapOffset, glm::value_ptr(mapOffset));
+                bgfx::setUniform(s.uChunkUp, glm::value_ptr(chunkUp));
+                bgfx::setTexture(0, s.uTex, texture);
+                bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | s.context->depthTestState(true) |
+                               BGFX_STATE_BLEND_ALPHA | BGFX_STATE_MSAA);
+                bgfx::submit(view, s.program);
+                ++s.stats.drawCalls;
+            }
         }
     }
     // Particles last: translucent, depth-tested, never written to depth.

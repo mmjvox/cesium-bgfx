@@ -34,6 +34,15 @@ void printUsage(const char* argv0) {
         "  --pitch <deg>               Initial pitch, negative = down (default: -45)\n"
         "  --sun-az <deg>              Sun azimuth (default: 135)\n"
         "  --sun-el <deg>              Sun elevation (default: 42)\n"
+        "Scene:\n"
+        "  --mode <3d|2d|columbus>     Scene mode at start (default: 3d). F1 / F2 / F3 switch while running.\n"
+        "  --projection <geographic|mercator>  Map projection of 2D / Columbus view (default: geographic)\n"
+        "  --morph <sec>               Seconds a scene mode change morphs over (default: 2)\n"
+        "  --exaggeration <x>          Terrain exaggeration (default: 1)\n"
+        "  --exaggeration-height <m>   Height the exaggeration scales about (default: 0)\n"
+        "  --globe-alpha <0..1>        Draw the globe translucent (front face alpha) to see below it\n"
+        "  --underground               Let the camera go underground (no collision detection) and\n"
+        "                              show the surface's underside in a dark colour\n"
         "Quality (--quality is applied first; the others override it):\n"
         "  --quality <low|medium|high|ultra|auto>  Preset (default: high). auto picks by GPU,\n"
         "                              display, CPU and RAM, then adapts to the frame rate.\n"
@@ -220,6 +229,11 @@ ParseResult parseArgs(int argc, char** argv, cesium_bgfx::GlobeViewerConfig& con
             display.vsync = false;
             continue;
         }
+        if (arg == "--underground") {
+            config.scene.undergroundInspection = true;
+            config.scene.globeTranslucency.undergroundColor = {0.06f, 0.05f, 0.04f, 0.92f};
+            continue;
+        }
         if (arg == "--clamp") {
             vector.clamp = true;
             continue;
@@ -308,6 +322,34 @@ ParseResult parseArgs(int argc, char** argv, cesium_bgfx::GlobeViewerConfig& con
             ok = parseNumber(value, config.camera.headingDeg);
         } else if (arg == "--pitch") {
             ok = parseNumber(value, config.camera.pitchDeg);
+        } else if (arg == "--mode") {
+            if (value == "3d") {
+                config.scene.mode = cesium_bgfx::SceneMode::Scene3D;
+            } else if (value == "2d") {
+                config.scene.mode = cesium_bgfx::SceneMode::Scene2D;
+            } else if (value == "columbus") {
+                config.scene.mode = cesium_bgfx::SceneMode::ColumbusView;
+            } else {
+                ok = false;
+            }
+        } else if (arg == "--projection") {
+            if (value == "geographic") {
+                config.scene.projection = cesium_bgfx::MapProjectionType::Geographic;
+            } else if (value == "mercator") {
+                config.scene.projection = cesium_bgfx::MapProjectionType::WebMercator;
+            } else {
+                ok = false;
+            }
+        } else if (arg == "--morph") {
+            ok = parseNumber(value, config.scene.morphDurationSeconds) && config.scene.morphDurationSeconds >= 0.0;
+        } else if (arg == "--exaggeration") {
+            ok = parseNumber(value, config.scene.terrainExaggeration) && config.scene.terrainExaggeration >= 0.0;
+        } else if (arg == "--exaggeration-height") {
+            ok = parseNumber(value, config.scene.terrainExaggerationRelativeHeight);
+        } else if (arg == "--globe-alpha") {
+            ok = parseNumber(value, config.scene.globeTranslucency.frontFaceAlpha) &&
+                 config.scene.globeTranslucency.frontFaceAlpha >= 0.0f && config.scene.globeTranslucency.frontFaceAlpha <= 1.0f;
+            config.scene.globeTranslucency.enabled = true;
         } else if (arg == "--screenshot") {
             config.screenshot.path = value;
         } else if (arg == "--screenshot-timeout") {

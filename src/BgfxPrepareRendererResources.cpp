@@ -68,12 +68,53 @@ struct PreparedPrimitiveData {
     bool unlit = false;
 
     PickingPrimitiveData picking;
+
+    std::vector<TileMapVertex> mapVertices;
+    glm::dvec2 mapOrigin{0.0};
 };
 
 struct PreparedTileLoadData {
     std::vector<PreparedTextureData> textures;
     std::vector<PreparedPrimitiveData> primitives;
 };
+
+// Places a primitive's vertices on the map: every vertex goes through the
+// ellipsoid and the projection in double precision, relative to the projected
+// position of the primitive's origin.
+void buildMapStream(const MapProjection& projection, PreparedPrimitiveData& prim) {
+    const CesiumGeospatial::Ellipsoid& ellipsoid = projection.ellipsoid();
+    const glm::dvec3 originEcef(prim.modelToEcef[3]);
+    const glm::dvec3 origin = projection.projectEcef(originEcef);
+    prim.mapOrigin = glm::dvec2(origin.x, origin.y);
+
+    const double worldWidth = projection.worldWidth();
+    prim.mapVertices.resize(prim.vertices.size());
+    const auto packUnit = [](double v) {
+        return static_cast<uint8_t>(std::lround(std::clamp(v * 0.5 + 0.5, 0.0, 1.0) * 255.0));
+    };
+    for (size_t i = 0; i < prim.vertices.size(); ++i) {
+        const TileVertex& v = prim.vertices[i];
+        const glm::dvec3 ecef(prim.modelToEcef * glm::dvec4(v.x, v.y, v.z, 1.0));
+        TileMapVertex& out = prim.mapVertices[i];
+        const auto carto = ellipsoid.cartesianToCartographic(ecef);
+        if (!carto) {
+            out = TileMapVertex{0.0f, 0.0f, 0.0f, {128, 128, 255, 255}};
+            continue;
+        }
+        const glm::dvec3 map = projection.project(*carto);
+        double dx = map.x - origin.x;
+        // A primitive on the antimeridian: take the short way round.
+        dx -= worldWidth * std::round(dx / worldWidth);
+        const double cosLat = std::cos(carto->latitude);
+        out.x = static_cast<float>(dx);
+        out.y = static_cast<float>(map.y - origin.y);
+        out.height = static_cast<float>(carto->height);
+        out.up[0] = packUnit(cosLat * std::cos(carto->longitude));
+        out.up[1] = packUnit(cosLat * std::sin(carto->longitude));
+        out.up[2] = packUnit(std::sin(carto->latitude));
+        out.up[3] = 255;
+    }
+}
 
 inline uint32_t packAbgr(float r, float g, float b, float a) {
     const auto toByte = [](float v) -> uint32_t {
@@ -641,8 +682,27 @@ bgfx::VertexLayout TileVertex::getLayout() {
     return layout;
 }
 
+bgfx::VertexLayout TileMapVertex::getLayout() {
+    bgfx::VertexLayout layout;
+    layout.begin()
+        .add(bgfx::Attrib::TexCoord5, 3, bgfx::AttribType::Float)
+        .add(bgfx::Attrib::TexCoord6, 4, bgfx::AttribType::Uint8, true)
+        .end();
+    return layout;
+}
+
 BgfxPrepareRendererResources::BgfxPrepareRendererResources()
-    : _vertexLayout(TileVertex::getLayout()) {}
+    : _vertexLayout(TileVertex::getLayout()), _mapVertexLayout(TileMapVertex::getLayout()) {}
+
+void BgfxPrepareRendererResources::setMapProjection(const MapProjection& projection) {
+    std::lock_guard<std::mutex> lock(_projectionMutex);
+    _projection = projection;
+}
+
+MapProjection BgfxPrepareRendererResources::mapProjection() const {
+    std::lock_guard<std::mutex> lock(_projectionMutex);
+    return _projection;
+}
 
 BgfxPrepareRendererResources::~BgfxPrepareRendererResources() {
     shutdownGpuResources();
@@ -708,6 +768,8 @@ BgfxPrepareRendererResources::prepareInLoadThread(
     }
 
     const CesiumGltf::Model& model = *pModel;
+
+    const MapProjection projection = mapProjection();
 
     glm::dmat4 rootTransform = transform;
     rootTransform = CesiumGltfContent::GltfUtilities::applyRtcCenter(model, rootTransform);
@@ -1112,6 +1174,7 @@ BgfxPrepareRendererResources::prepareInLoadThread(
                 }
             }
 
+            buildMapStream(projection, primData);
             pPrepared->primitives.push_back(std::move(primData));
         });
 
@@ -1200,6 +1263,13 @@ void* BgfxPrepareRendererResources::prepareInMainThread(
             primData.vertices.data(),
             static_cast<uint32_t>(primData.vertices.size() * sizeof(TileVertex)));
         gpuPrim.vbh = bgfx::createVertexBuffer(vbMem, _vertexLayout);
+        gpuPrim.mapOrigin = primData.mapOrigin;
+        if (primData.mapVertices.size() == primData.vertices.size()) {
+            gpuPrim.mapVbh = bgfx::createVertexBuffer(
+                bgfx::copy(primData.mapVertices.data(),
+                           static_cast<uint32_t>(primData.mapVertices.size() * sizeof(TileMapVertex))),
+                _mapVertexLayout);
+        }
 
         if (!primData.indices16.empty()) {
             const bgfx::Memory* ibMem = bgfx::copy(
@@ -1216,12 +1286,15 @@ void* BgfxPrepareRendererResources::prepareInMainThread(
         // An indexed mesh without its index buffer would draw as garbage, so drop
         // the primitive if either allocation fails (bgfx handle limits).
         const bool indexed = !primData.indices16.empty() || !primData.indices32.empty();
-        if (bgfx::isValid(gpuPrim.vbh) && (!indexed || bgfx::isValid(gpuPrim.ibh))) {
+        if (bgfx::isValid(gpuPrim.vbh) && bgfx::isValid(gpuPrim.mapVbh) && (!indexed || bgfx::isValid(gpuPrim.ibh))) {
             pGpuResources->primitives.push_back(std::move(gpuPrim));
         } else {
             std::fprintf(stderr, "[Renderer] Out of bgfx buffer handles; primitive skipped.\n");
             if (bgfx::isValid(gpuPrim.vbh)) {
                 bgfx::destroy(gpuPrim.vbh);
+            }
+            if (bgfx::isValid(gpuPrim.mapVbh)) {
+                bgfx::destroy(gpuPrim.mapVbh);
             }
             if (bgfx::isValid(gpuPrim.ibh)) {
                 bgfx::destroy(gpuPrim.ibh);
@@ -1246,6 +1319,9 @@ void BgfxPrepareRendererResources::free(
         for (const BgfxPrimitiveRenderResource& prim : pGpuResources->primitives) {
             if (bgfx::isValid(prim.vbh)) {
                 bgfx::destroy(prim.vbh);
+            }
+            if (bgfx::isValid(prim.mapVbh)) {
+                bgfx::destroy(prim.mapVbh);
             }
             if (bgfx::isValid(prim.ibh)) {
                 bgfx::destroy(prim.ibh);
@@ -1284,6 +1360,9 @@ void BgfxPrepareRendererResources::freeStandaloneModel(BgfxTileRenderResources* 
     for (const BgfxPrimitiveRenderResource& prim : pResources->primitives) {
         if (bgfx::isValid(prim.vbh)) {
             bgfx::destroy(prim.vbh);
+        }
+        if (bgfx::isValid(prim.mapVbh)) {
+            bgfx::destroy(prim.mapVbh);
         }
         if (bgfx::isValid(prim.ibh)) {
             bgfx::destroy(prim.ibh);

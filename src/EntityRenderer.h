@@ -10,6 +10,7 @@
 #include <cesium_bgfx/EntityPicker.h>
 #include <cesium_bgfx/GlobeCamera.h>
 #include <cesium_bgfx/JulianDate.h>
+#include <cesium_bgfx/SceneView.h>
 
 #include <CesiumAsync/AsyncSystem.h>
 
@@ -66,9 +67,11 @@ public:
 
     // Draws into `view` (depth-tested against what is already there).
     // `windowWidth/Height` are in the units of mouse positions, the
-    // framebuffer size in pixels.
+    // framebuffer size in pixels. `scene` says whether to draw on the globe, the
+    // flat map or a blend of the two (it must be what the view transform of
+    // `view` was set up for); the default is the plain 3D globe.
     void render(bgfx::ViewId view, const GlobeCamera& camera, uint32_t windowWidth, uint32_t windowHeight,
-                uint32_t framebufferWidth, uint32_t framebufferHeight);
+                uint32_t framebufferWidth, uint32_t framebufferHeight, const SceneView& scene = SceneView{});
 
     // Where an entity is (ECEF): where it was built, or, if it has a
     // time-dynamic position, where it was drawn last frame. Nothing if it is

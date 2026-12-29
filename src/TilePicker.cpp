@@ -242,9 +242,6 @@ PickResult TilePicker::pick(
     uint32_t viewportWidth,
     uint32_t viewportHeight,
     const std::vector<Cesium3DTilesSelection::Tile::ConstPointer>& renderedTiles) {
-
-    PickResult result;
-
     glm::dvec3 rayOrigin(0.0);
     glm::dvec3 rayDir(0.0, 0.0, -1.0);
     camera.screenToRay(
@@ -254,7 +251,15 @@ PickResult TilePicker::pick(
         viewportHeight,
         rayOrigin,
         rayDir);
+    return pickRay(rayOrigin, rayDir, renderedTiles);
+}
 
+PickResult TilePicker::pickRay(
+    const glm::dvec3& rayOrigin,
+    const glm::dvec3& rayDir,
+    const std::vector<Cesium3DTilesSelection::Tile::ConstPointer>& renderedTiles) {
+
+    PickResult result;
     const CesiumGeometry::Ray worldRay(rayOrigin, rayDir);
 
     const TileHit tileHit = raycastTiles(worldRay, renderedTiles);

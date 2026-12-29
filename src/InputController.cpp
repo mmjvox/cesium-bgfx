@@ -338,14 +338,9 @@ struct InputController::State {
             case Gesture::Spin: {
                 const std::optional<glm::dvec3> now = point ? groundAt(x, y, groundHeight) : std::nullopt;
                 if (point && now) {
-                    // Turn the globe so the grabbed point is back under the cursor.
-                    const glm::dvec3 axis = glm::cross(*now, *point);
-                    const double sine = glm::length(axis);
-                    const double angle = std::atan2(sine, glm::dot(*now, *point));
-                    if (sine > 1e-12 && angle > 0.0) {
-                        camera.rotateAboutGlobe(axis, angle);
-                        accumRotation += axis / sine * angle;
-                    }
+                    // Drag the world so the grabbed point is back under the
+                    // cursor: turn the globe, or slide the flat map.
+                    accumRotation += camera.grab(*point, *now);
                 } else if (!point) {
                     // Grabbed empty space: slide along the ground instead.
                     const double earthRadius = CesiumGeospatial::Ellipsoid::WGS84.getMaximumRadius();
@@ -389,12 +384,16 @@ struct InputController::State {
         const double k = (1.0 - decay) / tau;
         switch (glide) {
             case Gesture::Spin: {
+                // Radians on the globe, meters on a flat map.
+                const double unit = camera.getSceneMode() == SceneMode::Scene3D
+                                        ? 1.0
+                                        : CesiumGeospatial::Ellipsoid::WGS84.getMaximumRadius();
                 const double speed = glm::length(rotationVelocity);
-                if (speed / tau < 1e-8) {
+                if (speed / tau < 1e-8 * unit) {
                     glide = Gesture::None;
                     break;
                 }
-                camera.rotateAboutGlobe(rotationVelocity / speed, speed * k);
+                camera.applyGrabMotion(rotationVelocity * k);
                 rotationVelocity *= decay;
                 break;
             }

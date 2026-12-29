@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cesium_bgfx/Export.h>
+#include <cesium_bgfx/MapProjection.h>
 #include <Cesium3DTilesSelection/IPrepareRendererResources.h>
 #include <CesiumGltf/Model.h>
 #include <CesiumImage/Ktx2TranscodeTargets.h>
@@ -13,6 +14,7 @@
 
 #include <array>
 #include <cstdint>
+#include <mutex>
 #include <vector>
 
 namespace cesium_bgfx {
@@ -27,6 +29,21 @@ struct CESIUM_BGFX_API TileVertex {
     uint32_t abgr;
     // Second material UV set (see BgfxPrimitiveRenderResource::*UvSet).
     float u1, v1;
+
+    static bgfx::VertexLayout getLayout();
+};
+
+// Second vertex stream: where the vertex is on the flat map (scene modes 2D and
+// Columbus view) and how it would be exaggerated. Built next to TileVertex when
+// a tile is prepared, in double precision, so the map is as jitter-free as the
+// globe.
+struct CESIUM_BGFX_API TileMapVertex {
+    // Map x, y relative to BgfxPrimitiveRenderResource::mapOrigin (meters), and
+    // the height above the ellipsoid.
+    float x, y, height;
+    // Geodetic surface normal (ECEF), each component in [-1, 1] stored as
+    // (n * 0.5 + 0.5) * 255. The direction vertical exaggeration pushes along.
+    uint8_t up[4];
 
     static bgfx::VertexLayout getLayout();
 };
@@ -93,6 +110,10 @@ struct PickingPrimitiveData {
 struct BgfxPrimitiveRenderResource {
     bgfx::VertexBufferHandle vbh = BGFX_INVALID_HANDLE;
     bgfx::IndexBufferHandle ibh = BGFX_INVALID_HANDLE;
+    // TileMapVertex stream (same vertex count as vbh).
+    bgfx::VertexBufferHandle mapVbh = BGFX_INVALID_HANDLE;
+    // The primitive's origin on the map (x, y), double precision.
+    glm::dvec2 mapOrigin{0.0};
 
     int32_t baseColorTexIndex = -1;
     int32_t metallicRoughnessTexIndex = -1;
@@ -148,6 +169,11 @@ public:
 
     BgfxPrepareRendererResources(const BgfxPrepareRendererResources&) = delete;
     BgfxPrepareRendererResources& operator=(const BgfxPrepareRendererResources&) = delete;
+
+    // The projection of the map streams of tiles prepared from now on. Tiles that
+    // are already loaded keep theirs: the viewer reloads them when it changes.
+    void setMapProjection(const MapProjection& projection);
+    MapProjection mapProjection() const;
 
     // Must be called after bgfx::init() and before bgfx::shutdown().
     void initGpuResources();
@@ -220,6 +246,9 @@ public:
 
 private:
     bgfx::VertexLayout _vertexLayout;
+    bgfx::VertexLayout _mapVertexLayout;
+    mutable std::mutex _projectionMutex;
+    MapProjection _projection{};
     bgfx::TextureHandle _fallbackWhiteTexture  = BGFX_INVALID_HANDLE;
     bgfx::TextureHandle _fallbackNormalTexture = BGFX_INVALID_HANDLE;
 };

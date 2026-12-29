@@ -18,3 +18,5 @@ vec2 a_texcoord2 : TEXCOORD2;
 vec4 a_color0    : COLOR0;
 vec2 a_texcoord3 : TEXCOORD3;
 vec4 v_vecExtra  : TEXCOORD4 = vec4(0.0, 0.0, 0.0, 0.0);
+vec3 a_texcoord5 : TEXCOORD5;
+vec4 a_texcoord6 : TEXCOORD6;

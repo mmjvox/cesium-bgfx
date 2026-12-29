@@ -1,4 +1,4 @@
-$input a_position, a_normal, a_texcoord0, a_color0
+$input a_position, a_normal, a_texcoord0, a_color0, a_texcoord5, a_texcoord6
 $output v_color0, v_texcoord0, v_vecExtra
 
 // Vector layer vertex shader: polygon fills, screen-space-width lines,
@@ -11,6 +11,24 @@ $output v_color0, v_texcoord0, v_vecExtra
 //                   in pixels (y up), a_texcoord0 = uv
 
 #include <bgfx_shader.sh>
+#include "scene_mode.sh"
+
+// Second vertex stream (the same geometry on the flat map): a_texcoord5 = this
+// vertex, a_texcoord6 = the other end of a line, each as map x, y relative to
+// the chunk's origin (m) and height above the chunk origin's.
+uniform vec4 u_mapOffset;  // xy: chunk origin on the map minus the camera's (m), z: its height (m)
+uniform vec4 u_chunkUp;    // xyz: surface normal at the chunk origin (ECEF)
+
+// Position relative to the eye after the scene mode: `local` is the vertex in
+// the chunk's ECEF frame, `mapLocal` the same vertex on the map.
+vec3 scenePosition(vec3 local, vec3 mapLocal)
+{
+    float height = mapLocal.z + u_mapOffset.z;
+    vec3 globe   = mul(u_model[0], vec4(local, 1.0)).xyz;
+    globe += u_chunkUp.xyz * ((u_sceneParams0.z - 1.0) * (height - u_sceneParams0.w));
+    vec3 map = mapRelativeToEye(mapLocal.xy + u_mapOffset.xy, height);
+    return blendScenePosition(globe, map);
+}
 
 uniform vec4 u_vecParams0; // x kind, y view-ray bias (m), z/w viewport size (px)
 uniform vec4 u_vecParams1; // x line width px | sprite scale, y dash px, z glow, w near plane (m)
@@ -26,7 +44,7 @@ void main()
 
     // Eye-relative position; pulling it towards the eye keeps draped geometry
     // from fighting with the surface it lies on.
-    vec3 vp = mul(u_modelView, vec4(a_position, 1.0)).xyz;
+    vec3 vp = mul(u_view, vec4(scenePosition(a_position, a_texcoord5.xyz), 1.0)).xyz;
     vp -= normalize(vp) * bias;
 
     vec4 outPos   = vec4(0.0, 0.0, 2.0, 1.0);
@@ -39,7 +57,7 @@ void main()
     }
     else if (kind < 1.5)
     {
-        vec3 vo = mul(u_modelView, vec4(a_normal, 1.0)).xyz;
+        vec3 vo = mul(u_view, vec4(scenePosition(a_normal, a_texcoord6.xyz), 1.0)).xyz;
         vo -= normalize(vo) * bias;
 
         float nearZ = -u_vecParams1.w;

@@ -96,6 +96,7 @@ public:
     bool setDisplay(const DisplaySettings& display);
     bool setSource(const DataSourceSettings& source);
     bool setLighting(const LightingSettings& lighting);
+    bool setScene(const SceneSettings& scene);
     // Keyboard and mouse controls: see ControlSettings. Takes effect on the
     // next frame; a drag in progress is dropped.
     bool setControls(const ControlSettings& controls);
@@ -109,6 +110,24 @@ public:
     // request applied at the start of the next one. Both work from any thread.
     GlobeCamera::View cameraView() const;
     void setCameraView(const GlobeCamera::View& view);
+
+    // --- Scene modes ------------------------------------------------------------
+    // Shows the globe in 3D, as a 2D map or as a Columbus view (2.5D: a flat map
+    // with 3D relief, tilting allowed), morphing between them over
+    // `morphDurationSeconds` (0 = at once; negative = SceneSettings::
+    // morphDurationSeconds). The camera glides into the pose the new mode needs
+    // (2D looks straight down). Any thread, like the setters above.
+    bool setSceneMode(SceneMode mode, double morphDurationSeconds = -1.0);
+    SceneMode sceneMode() const;
+    // Progress of a scene mode change in [0, 1]: 0 as it starts, 1 once done
+    // (and while none is running). Updated every frame.
+    double sceneMorphTime() const;
+    // Vertical exaggeration of terrain, tiles and entities (see SceneSettings).
+    bool setTerrainExaggeration(double scale, double relativeHeightMeters = 0.0);
+    bool setGlobeTranslucency(const GlobeTranslucencySettings& translucency);
+    // Lets the camera go below ground and see through the surface (see
+    // SceneSettings::undergroundInspection).
+    bool setUndergroundInspection(bool enabled);
 
     // --- Entities and vector data ------------------------------------------
     // Points, lines, polygons, billboards, labels and glTF models placed on the

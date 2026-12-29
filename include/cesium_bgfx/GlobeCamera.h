@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cesium_bgfx/Export.h>
+#include <cesium_bgfx/MapProjection.h>
 #include <Cesium3DTilesSelection/ViewState.h>
 #include <CesiumGeospatial/Ellipsoid.h>
 
@@ -55,6 +56,60 @@ public:
     void setLimits(const Limits& limits);
     const Limits& getLimits() const noexcept { return _limits; }
 
+    // --- Scene mode -----------------------------------------------------------
+    // The camera's pose is always kept as a look-at point (longitude, latitude,
+    // height), an orbit distance, a heading and a pitch, whatever the scene
+    // mode. In the flat modes that same pose is read in map coordinates (see
+    // getMapPose()) while the 3D (ECEF) pose stays available for choosing and
+    // picking tiles. The mode changes how the motions below behave:
+    //
+    //   Scene3D        as before.
+    //   ColumbusView   a flat map with 3D relief. Spinning slides the map (planar
+    //                  pan), tilting and looking work as on the globe, and the
+    //                  camera keeps above the ground at its map position.
+    //   Scene2D        straight down on a flat map: panning, zooming (the orbit
+    //                  distance is the zoom) and twisting (heading). Pitch and
+    //                  target height are locked to -90 degrees and 0.
+    //
+    // World points used by pickEllipsoid(), zoom(), orbit() and grab() are in
+    // the space of the current mode: ECEF in 3D, map coordinates (x east, y
+    // north, z height) in the flat modes.
+    void setMapProjection(const MapProjection& projection);
+    const MapProjection& getMapProjection() const noexcept { return _projection; }
+    // `tweenSeconds` > 0 turns the pose gradually into the one the mode needs
+    // (2D: looking straight down at height 0) instead of jumping.
+    void setSceneMode(SceneMode mode, double tweenSeconds = 0.0);
+    SceneMode getSceneMode() const noexcept { return _mode; }
+
+    // The pose in map coordinates (x east, y north, z height, meters).
+    struct MapPose {
+        glm::dvec3 position{0.0};
+        glm::dvec3 forward{0.0, 0.0, -1.0};
+        glm::dvec3 up{0.0, 1.0, 0.0};
+    };
+    // Valid in every mode (the pose the flat modes would show).
+    MapPose getMapPose() const noexcept { return {_mapPos, _mapForward, _mapUp}; }
+    // Height of the camera above the map plane, and near / far planes for the
+    // flat modes (the 3D ones are getAltitudeMeters() / getNearPlane() / ...).
+    double getMapAltitudeMeters() const noexcept { return _mapAltitude; }
+    double getMapNearPlane() const noexcept { return _mapNear; }
+    double getMapFarPlane() const noexcept { return _mapFar; }
+    // The camera position as longitude / latitude / height (radians, meters) in
+    // the current mode: in the flat modes where the map position unprojects to.
+    CesiumGeospatial::Cartographic getEyeCartographic() const noexcept;
+    // A copy whose pose getters (getPositionEcef(), getForwardEcef(), getUpEcef(),
+    // screenToRay(), ...) answer in map coordinates: what the picking code that
+    // works on world points needs to pick on the flat map.
+    GlobeCamera mapSpaceView() const;
+    // Ray through a pixel in map coordinates (see getMapPose()).
+    void screenToRayMap(
+        double mouseX,
+        double mouseY,
+        uint32_t viewportWidth,
+        uint32_t viewportHeight,
+        glm::dvec3& outOrigin,
+        glm::dvec3& outDirection) const noexcept;
+
     // --- Surface knowledge, fed by the viewer from the loaded tiles ---------
     // Height (m above the ellipsoid) of the surface around the view centre.
     // Grabbing and zooming toward a pixel intersect the ray with the ellipsoid
@@ -67,9 +122,18 @@ public:
     // orientation. Used to push it back out of terrain it has moved into.
     void translate(const glm::dvec3& deltaEcef);
     void setSurfaceHeightBelow(std::optional<double> heightMeters) noexcept { _surfaceHeightBelow = heightMeters; }
+    // The camera is below the surface it was told about (see above): only
+    // possible with collision detection off.
+    bool isUnderground() const noexcept {
+        if (!_surfaceHeightBelow) {
+            return false;
+        }
+        return (_mode == SceneMode::Scene3D ? _eyeHeight : _mapPos.z) < *_surfaceHeightBelow;
+    }
 
     // Point where the ray through a pixel meets the ellipsoid raised by
-    // `heightMeters` (ECEF), or nothing if it misses.
+    // `heightMeters` (ECEF), or, in the flat modes, the plane at that height
+    // (map coordinates; in 2D always the plane at 0). Nothing if it misses.
     std::optional<glm::dvec3> pickEllipsoid(
         double mouseX,
         double mouseY,
@@ -79,7 +143,14 @@ public:
 
     // --- Motions (each applies at once) -------------------------------------
     // Turns the whole camera about the Earth's centre: spinning the globe.
+    // (3D only; in the flat modes use grab() / applyGrabMotion().)
     void rotateAboutGlobe(const glm::dvec3& axis, double angleRad);
+    // Drags the world so the point `grabbed` (from pickEllipsoid()) ends up
+    // where `now` is. Returns the motion made: a rotation vector (axis x angle)
+    // on the globe, a translation of the map in the flat modes. Feeding it
+    // (scaled) to applyGrabMotion() repeats the move, for inertia.
+    glm::dvec3 grab(const glm::dvec3& grabbed, const glm::dvec3& now);
+    void applyGrabMotion(const glm::dvec3& motion);
     // Orbits around `pivot` (default: the look-at point). A positive heading
     // change turns the view clockwise seen from above; a positive pitch change
     // raises the view direction. Cannot tilt above the horizon.
@@ -178,6 +249,12 @@ private:
     glm::dvec3 targetEcef() const;
     // Sets the pose from a look-at point, a view direction and a distance.
     void setPose(const glm::dvec3& targetEcef, const glm::dvec3& forwardEcef, double distanceMeters);
+    // The same in map coordinates.
+    void setPoseMap(const glm::dvec3& targetMap, const glm::dvec3& forwardMap, double distanceMeters);
+    void rotateViewMap(const glm::dvec3& pivot, double deltaHeadingRad, double deltaPitchRad, double pitchCeilingRad);
+    void applyModeConstraints() noexcept;
+    double minPitchRad() const noexcept;
+    double maxLatitudeRad() const noexcept;
     void rotateView(const glm::dvec3& pivot, double deltaHeadingRad, double deltaPitchRad, double pitchCeilingRad);
     void applyCollision();
     void recomputePose();
@@ -201,8 +278,19 @@ private:
     glm::dvec3 _upEcef{0.0, 1.0, 0.0};
 
     double _altitudeMeters = 15000.0;
+    double _eyeHeight = 15000.0; // above the ellipsoid, may be negative
     double _nearPlane = 1.0;
     double _farPlane = 1000000.0;
+
+    // The same pose in map coordinates.
+    SceneMode _mode = SceneMode::Scene3D;
+    MapProjection _projection{};
+    glm::dvec3 _mapPos{0.0};
+    glm::dvec3 _mapForward{0.0, 0.0, -1.0};
+    glm::dvec3 _mapUp{0.0, 1.0, 0.0};
+    double _mapAltitude = 15000.0;
+    double _mapNear = 1.0;
+    double _mapFar = 1000000.0;
 
     // Initial state for ResetView
     double _initLonDeg = -122.4194;
@@ -221,6 +309,7 @@ private:
         View to;
         double duration = 1.0;
         double elapsed = 0.0;
+        bool modeTween = false; // turning into the pose a scene mode needs
     };
     std::optional<Flight> _flight;
     bool _tracking = false;

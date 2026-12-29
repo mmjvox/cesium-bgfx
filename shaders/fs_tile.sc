@@ -22,6 +22,11 @@ uniform vec4 u_overlayFlags;       // x = overlay0 alpha (0=off), y = overlay1 a
 uniform vec4 u_uvSets;            // which UV set (0 = TEXCOORD slot 0, 1 = slot 1) each texture uses: x base color, y metallic-roughness, z normal, w occlusion
 uniform vec4 u_uvSets2;           // x = emissive UV set, y = occlusion strength, z = hasOcclusion (>0.5)
 uniform vec4 u_cameraUp;           // xyz = camera/local up direction in ECEF, w = unused
+// Globe translucency / underground (only for the globe's own tiles, not models).
+uniform vec4 u_globeParams;        // x = front face alpha, y = back face alpha, z = camera is underground (>0.5), w = apply to this draw (>0.5)
+uniform vec4 u_globeFade;          // distance fade of the globe's alpha: x near (m), y far (m), z alpha at near, w alpha at far
+uniform vec4 u_undergroundColor;   // rgba seen on the underside of the globe from underground
+uniform vec4 u_undergroundFade;    // distance fade of undergroundColor.a, as u_globeFade
 
 const float PI = 3.14159265359;
 
@@ -90,6 +95,33 @@ vec3 applyHaze(vec3 color, float dist)
     return mix(color, horizonColor, clamp(fogFactor, 0.0, 0.85));
 }
 
+// Alpha at `dist` meters: `fade.z` up to fade.x, `fade.w` from fade.y, linear in
+// between. A zero-width range is a constant.
+float fadeByDistance(vec4 fade, float dist)
+{
+    float t = clamp((dist - fade.x) / max(fade.y - fade.x, 1e-3), 0.0, 1.0);
+    return mix(fade.z, fade.w, t);
+}
+
+// The globe seen from outside is front-facing; its underside (from underground,
+// or through a translucent surface) is back-facing. Returns the alpha factor;
+// `under` says the pixel shows the underground colour instead of the surface.
+float globeAlpha(bool frontFacing, float dist, out float under)
+{
+    under = 0.0;
+    if (u_globeParams.w < 0.5) {
+        return 1.0;
+    }
+    if (frontFacing) {
+        return u_globeParams.x * fadeByDistance(u_globeFade, dist);
+    }
+    if (u_globeParams.z > 0.5) {
+        under = 1.0;
+        return u_undergroundColor.a * fadeByDistance(u_undergroundFade, dist);
+    }
+    return u_globeParams.y * fadeByDistance(u_globeFade, dist);
+}
+
 vec2 selectUv(float set, vec2 uv0, vec2 uv1)
 {
     return set > 0.5 ? uv1 : uv0;
@@ -116,6 +148,11 @@ void main()
         discard;
     }
     float alpha = u_materialFlags.z > 0.5 ? baseColor.a : 1.0;
+    float underground = 0.0;
+    alpha *= globeAlpha(gl_FrontFacing, length(v_worldPos), underground);
+    if (alpha < 0.003) {
+        discard;
+    }
 
     // Drape Raster Overlays (converted to linear)
     if (u_overlayFlags.x > 0.001) {
@@ -134,7 +171,8 @@ void main()
     // KHR_materials_unlit (e.g. photogrammetry): lighting is already baked into
     // the texture, so only apply the aerial haze.
     if (u_materialFlags.y > 0.5) {
-        gl_FragColor = vec4(linearToSrgb(applyHaze(baseColor.rgb, length(v_worldPos))), alpha);
+        vec3 unlitColor = linearToSrgb(applyHaze(baseColor.rgb, length(v_worldPos)));
+        gl_FragColor = vec4(underground > 0.5 ? u_undergroundColor.rgb : unlitColor, alpha);
         return;
     }
 
@@ -212,5 +250,8 @@ void main()
 
     // Tone mapping & gamma correction
     color = linearToSrgb(acesToneMap(color));
+    if (underground > 0.5) {
+        color = u_undergroundColor.rgb;
+    }
     gl_FragColor = vec4(color, alpha);
 }

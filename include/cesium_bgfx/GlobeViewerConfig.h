@@ -2,9 +2,11 @@
 
 #include <cesium_bgfx/ControlSettings.h>
 #include <cesium_bgfx/Export.h>
+#include <cesium_bgfx/MapProjection.h>
 
 #include <bgfx/bgfx.h>
 
+#include <array>
 #include <cstdint>
 #include <string>
 
@@ -191,6 +193,74 @@ struct ScreenshotSettings {
     double timeoutSec = 150.0;
 };
 
+// An alpha that depends on the distance to the camera: `nearAlpha` up to
+// `nearMeters`, `farAlpha` from `farMeters`, linear in between (CesiumJS's
+// NearFarScalar). Equal alphas make it a constant.
+struct NearFarAlpha {
+    bool operator==(const NearFarAlpha&) const = default;
+
+    double nearMeters = 0.0;
+    double farMeters = 1.0;
+    float nearAlpha = 1.0f;
+    float farAlpha = 1.0f;
+};
+
+// The globe's own tiles (the main tileset: terrain, or Google's 3D Tiles) seen
+// through a translucent surface, and what the underside looks like from
+// underground. Entities and 3D models are never made translucent. To look at
+// pipes, tunnels or sampled paths below ground, also turn collision detection off
+// (ControlSettings::enableCollisionDetection, or SceneSettings::undergroundInspection).
+struct GlobeTranslucencySettings {
+    bool operator==(const GlobeTranslucencySettings&) const = default;
+
+    // Draw the globe blended instead of opaque. Off: it is opaque, and only
+    // `undergroundColor` can change that.
+    bool enabled = false;
+    // Alpha of the surface seen from above.
+    float frontFaceAlpha = 1.0f;
+    // Alpha of the surface seen from below while the camera is above ground (the
+    // far side of the Earth through a translucent globe). 0 hides it.
+    float backFaceAlpha = 0.0f;
+    // Scales both alphas with the distance to the camera (e.g. fade the globe
+    // out as the camera comes close). Constant by default.
+    NearFarAlpha alphaByDistance{};
+    // Colour of the globe's underside when the camera is below the surface. An
+    // alpha of 0 leaves it invisible (back faces are culled).
+    std::array<float, 4> undergroundColor{0.0f, 0.0f, 0.0f, 0.0f};
+    // Scales undergroundColor's alpha with the distance to the camera.
+    NearFarAlpha undergroundAlphaByDistance{};
+
+    // The globe is drawn blended and double-sided.
+    bool blended() const noexcept { return enabled || undergroundColor[3] > 0.0f; }
+};
+
+// How the globe is shown: 3D, 2D or Columbus view, the map projection of the
+// flat ones, vertical exaggeration and underground viewing.
+struct SceneSettings {
+    bool operator==(const SceneSettings&) const = default;
+
+    // Scene mode at start-up, and what GlobeViewer::setSceneMode() changes.
+    SceneMode mode = SceneMode::Scene3D;
+    // Projection of the 2D and Columbus view maps. Changing it restarts the
+    // graphics (every loaded tile is placed on the map when it is prepared).
+    MapProjectionType projection = MapProjectionType::Geographic;
+    // Seconds a scene mode change morphs over (setSceneMode's default).
+    double morphDurationSeconds = 2.0;
+
+    // Scales heights above `terrainExaggerationRelativeHeight` (meters above the
+    // ellipsoid) in the vertex shaders: terrain, tiles, entities and models.
+    // 1 = true heights; 0 flattens everything onto the reference height.
+    double terrainExaggeration = 1.0;
+    double terrainExaggerationRelativeHeight = 0.0;
+
+    GlobeTranslucencySettings globeTranslucency{};
+
+    // For inspecting what is below the surface: the camera may go underground
+    // (collision detection is off, whatever ControlSettings say). Combine with
+    // globeTranslucency to see subsurface pipes, tunnels and entities.
+    bool undergroundInspection = false;
+};
+
 // Entities, vector data and labels (see EntityManager).
 struct VectorSettings {
     bool operator==(const VectorSettings&) const = default;
@@ -212,6 +282,7 @@ struct GlobeViewerConfig {
     CameraSettings camera{};
     ScreenshotSettings screenshot{};
     VectorSettings vector{};
+    SceneSettings scene{};
 
     // Keyboard and mouse: what each input does, and how the camera feels.
     // Defaults follow CesiumJS. Every action can be disabled or remapped, also

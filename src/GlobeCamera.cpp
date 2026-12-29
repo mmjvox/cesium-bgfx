@@ -25,6 +25,8 @@ constexpr double kMaxPitchRad = 89.0 * kDegToRad;
 constexpr double kMaxTiltPitchRad = -2.0 * kDegToRad;
 constexpr double kMaxLatRad = 89.5 * kDegToRad;
 
+constexpr double kHalfPi = 0.5 * kPi;
+
 double wrapLongitude(double lonRad) {
     return std::remainder(lonRad, 2.0 * kPi);
 }
@@ -54,11 +56,12 @@ void GlobeCamera::setTarget(
 
 void GlobeCamera::setView(const View& view) {
     _targetLonRad = wrapLongitude(view.longitudeDeg * kDegToRad);
-    _targetLatRad = std::clamp(view.latitudeDeg * kDegToRad, -kMaxLatRad, kMaxLatRad);
+    _targetLatRad = std::clamp(view.latitudeDeg * kDegToRad, -maxLatitudeRad(), maxLatitudeRad());
     _targetHeight = view.targetHeightMeters;
     _distanceMeters = std::clamp(view.distanceMeters, _limits.minDistanceMeters, _limits.maxDistanceMeters);
     _headingRad = view.headingDeg * kDegToRad;
-    _pitchRad = std::clamp(view.pitchDeg * kDegToRad, kMinPitchRad, kMaxPitchRad);
+    _pitchRad = std::clamp(view.pitchDeg * kDegToRad, minPitchRad(), kMaxPitchRad);
+    applyModeConstraints();
 
     recomputePose();
 }
@@ -96,6 +99,19 @@ std::optional<glm::dvec3> GlobeCamera::pickEllipsoid(
     double heightMeters) const noexcept {
     glm::dvec3 origin(0.0);
     glm::dvec3 direction(0.0, 0.0, -1.0);
+    if (_mode != SceneMode::Scene3D) {
+        // The flat modes: the plane at that height.
+        screenToRayMap(mouseX, mouseY, viewportWidth, viewportHeight, origin, direction);
+        const double planeHeight = _mode == SceneMode::Scene2D ? 0.0 : heightMeters;
+        if (std::abs(direction.z) < 1e-9) {
+            return std::nullopt;
+        }
+        const double t = (planeHeight - origin.z) / direction.z;
+        if (!(t > 0.0)) {
+            return std::nullopt;
+        }
+        return origin + direction * t;
+    }
     screenToRay(mouseX, mouseY, viewportWidth, viewportHeight, origin, direction);
 
     const glm::dvec3 radii = CesiumGeospatial::Ellipsoid::WGS84.getRadii() + glm::dvec3(heightMeters);
@@ -116,7 +132,7 @@ void GlobeCamera::setPose(const glm::dvec3& targetPos, const glm::dvec3& forward
     if (!carto || glm::dot(forward, forward) < 1e-12) {
         return;
     }
-    const double lat = std::clamp(carto->latitude, -kMaxLatRad, kMaxLatRad);
+    const double lat = std::clamp(carto->latitude, -maxLatitudeRad(), maxLatitudeRad());
     const double lon = wrapLongitude(carto->longitude);
 
     const glm::dvec3 anchor =
@@ -132,12 +148,118 @@ void GlobeCamera::setPose(const glm::dvec3& targetPos, const glm::dvec3& forward
     if (std::abs(sinPitch) < 0.999999999) {
         _headingRad = std::remainder(std::atan2(glm::dot(f, east), glm::dot(f, north)), 2.0 * kPi);
     }
-    _pitchRad = std::clamp(std::asin(sinPitch), kMinPitchRad, kMaxPitchRad);
+    _pitchRad = std::clamp(std::asin(sinPitch), minPitchRad(), kMaxPitchRad);
     _targetLonRad = lon;
     _targetLatRad = lat;
     _targetHeight = carto->height;
     _distanceMeters = std::clamp(distanceMeters, _limits.minDistanceMeters, _limits.maxDistanceMeters);
+    applyModeConstraints();
     recomputePose();
+}
+
+void GlobeCamera::setPoseMap(const glm::dvec3& targetMap, const glm::dvec3& forward, double distanceMeters) {
+    if (glm::dot(forward, forward) < 1e-12) {
+        return;
+    }
+    const CesiumGeospatial::Cartographic carto = _projection.unproject(targetMap);
+    const glm::dvec3 f = glm::normalize(forward);
+    const double sinPitch = std::clamp(f.z, -1.0, 1.0);
+    // Looking straight up or down leaves the heading undefined: keep it.
+    if (std::abs(sinPitch) < 0.999999999) {
+        _headingRad = std::remainder(std::atan2(f.x, f.y), 2.0 * kPi);
+    }
+    _pitchRad = std::clamp(std::asin(sinPitch), minPitchRad(), kMaxPitchRad);
+    _targetLonRad = wrapLongitude(carto.longitude);
+    _targetLatRad = std::clamp(carto.latitude, -maxLatitudeRad(), maxLatitudeRad());
+    _targetHeight = carto.height;
+    _distanceMeters = std::clamp(distanceMeters, _limits.minDistanceMeters, _limits.maxDistanceMeters);
+    applyModeConstraints();
+    recomputePose();
+}
+
+double GlobeCamera::minPitchRad() const noexcept {
+    return _mode == SceneMode::Scene2D ? -kHalfPi : kMinPitchRad;
+}
+
+double GlobeCamera::maxLatitudeRad() const noexcept {
+    return _mode == SceneMode::Scene3D ? kMaxLatRad : std::min(kMaxLatRad, _projection.maxLatitude());
+}
+
+// 2D looks straight down at a map without relief.
+void GlobeCamera::applyModeConstraints() noexcept {
+    if (_mode == SceneMode::Scene2D) {
+        _pitchRad = -kHalfPi;
+        _targetHeight = 0.0;
+    }
+}
+
+void GlobeCamera::setMapProjection(const MapProjection& projection) {
+    _projection = projection;
+    setView(getView());
+}
+
+void GlobeCamera::setSceneMode(SceneMode mode, double tweenSeconds) {
+    if (mode == _mode) {
+        return;
+    }
+    _mode = mode;
+    const View now = getView();
+    View wanted    = now;
+    if (mode == SceneMode::Scene2D) {
+        wanted.pitchDeg           = -90.0;
+        wanted.targetHeightMeters = 0.0;
+    }
+    if (mode != SceneMode::Scene3D) {
+        wanted.latitudeDeg = std::clamp(wanted.latitudeDeg, -maxLatitudeRad() * kRadToDeg, maxLatitudeRad() * kRadToDeg);
+    }
+    _flight.reset();
+    if (tweenSeconds > 0.0 && (wanted.pitchDeg != now.pitchDeg || wanted.targetHeightMeters != now.targetHeightMeters ||
+                               wanted.latitudeDeg != now.latitudeDeg)) {
+        // Keep the old pose for now (the constraints of the new mode would snap
+        // it) and glide into the new one.
+        const SceneMode target = _mode;
+        _mode                  = SceneMode::Scene3D;
+        setView(now);
+        _mode = target;
+        _flight = Flight{now, wanted, tweenSeconds, 0.0};
+        _flight->modeTween = true;
+    } else {
+        setView(wanted);
+    }
+}
+
+CesiumGeospatial::Cartographic GlobeCamera::getEyeCartographic() const noexcept {
+    if (_mode == SceneMode::Scene3D) {
+        const auto carto = CesiumGeospatial::Ellipsoid::WGS84.cartesianToCartographic(_positionEcef);
+        return carto ? *carto : CesiumGeospatial::Cartographic(0.0, 0.0, 0.0);
+    }
+    return _projection.unproject(_mapPos);
+}
+
+GlobeCamera GlobeCamera::mapSpaceView() const {
+    GlobeCamera view = *this;
+    view._positionEcef = _mapPos;
+    view._forwardEcef  = _mapForward;
+    view._upEcef       = _mapUp;
+    return view;
+}
+
+void GlobeCamera::screenToRayMap(
+    double mouseX,
+    double mouseY,
+    uint32_t viewportWidth,
+    uint32_t viewportHeight,
+    glm::dvec3& outOrigin,
+    glm::dvec3& outDirection) const noexcept {
+    const double w = static_cast<double>(std::max(1u, viewportWidth));
+    const double h = static_cast<double>(std::max(1u, viewportHeight));
+    const double ndcX = (2.0 * mouseX / w) - 1.0;
+    const double ndcY = 1.0 - (2.0 * mouseY / h);
+    const double tanHalfFovY = std::tan(_verticalFovRad * 0.5);
+    const double tanHalfFovX = tanHalfFovY * (w / h);
+    const glm::dvec3 right = glm::normalize(glm::cross(_mapForward, _mapUp));
+    outOrigin = _mapPos;
+    outDirection = glm::normalize(_mapForward + right * (ndcX * tanHalfFovX) + _mapUp * (ndcY * tanHalfFovY));
 }
 
 void GlobeCamera::rotateAboutGlobe(const glm::dvec3& axis, double angleRad) {
@@ -146,6 +268,80 @@ void GlobeCamera::rotateAboutGlobe(const glm::dvec3& axis, double angleRad) {
     }
     const glm::dquat rotation = glm::angleAxis(angleRad, glm::normalize(axis));
     setPose(rotation * targetEcef(), rotation * _forwardEcef, _distanceMeters);
+}
+
+glm::dvec3 GlobeCamera::grab(const glm::dvec3& grabbed, const glm::dvec3& now) {
+    if (_tracking) {
+        return glm::dvec3(0.0);
+    }
+    if (_mode != SceneMode::Scene3D) {
+        glm::dvec3 motion = grabbed - now;
+        motion.z = 0.0;
+        applyGrabMotion(motion);
+        return motion;
+    }
+    // Turn the globe so the grabbed point is back under the cursor.
+    const glm::dvec3 axis = glm::cross(now, grabbed);
+    const double sine = glm::length(axis);
+    const double angle = std::atan2(sine, glm::dot(now, grabbed));
+    if (!(sine > 1e-12) || !(angle > 0.0)) {
+        return glm::dvec3(0.0);
+    }
+    rotateAboutGlobe(axis, angle);
+    return axis / sine * angle;
+}
+
+void GlobeCamera::applyGrabMotion(const glm::dvec3& motion) {
+    if (_tracking) {
+        return;
+    }
+    const double length = glm::length(motion);
+    if (!(length > 0.0)) {
+        return;
+    }
+    if (_mode == SceneMode::Scene3D) {
+        rotateAboutGlobe(motion / length, length);
+        return;
+    }
+    const glm::dvec3 target = _projection.project(_targetLonRad, _targetLatRad, _targetHeight);
+    setPoseMap(target + glm::dvec3(motion.x, motion.y, 0.0), _mapForward, _distanceMeters);
+}
+
+void GlobeCamera::rotateViewMap(
+    const glm::dvec3& pivot,
+    double deltaHeadingRad,
+    double deltaPitchRad,
+    double pitchCeilingRad) {
+    const glm::dvec3 up(0.0, 0.0, 1.0);
+    glm::dvec3 position = _mapPos;
+    glm::dvec3 forward = _mapForward;
+
+    if (deltaHeadingRad != 0.0) {
+        const glm::dquat turn = glm::angleAxis(-deltaHeadingRad, up);
+        position = pivot + turn * (position - pivot);
+        forward = turn * forward;
+        if (_mode == SceneMode::Scene2D) {
+            // Looking straight down has no heading to read back from the
+            // direction, so turn it here.
+            _headingRad = std::remainder(_headingRad + deltaHeadingRad, 2.0 * kPi);
+        }
+    }
+
+    if (deltaPitchRad != 0.0 && _mode != SceneMode::Scene2D) {
+        glm::dvec3 right = glm::cross(forward, up);
+        const double length = glm::length(right);
+        if (length > 1e-9) {
+            right /= length;
+            const double current = std::asin(std::clamp(forward.z, -1.0, 1.0));
+            const double ceiling = std::max(pitchCeilingRad, current);
+            const double wanted = std::clamp(current + deltaPitchRad, kMinPitchRad, ceiling);
+            const glm::dquat tilt = glm::angleAxis(wanted - current, right);
+            position = pivot + tilt * (position - pivot);
+            forward = tilt * forward;
+        }
+    }
+
+    setPoseMap(position + forward * _distanceMeters, forward, _distanceMeters);
 }
 
 void GlobeCamera::rotateView(
@@ -184,11 +380,27 @@ void GlobeCamera::rotateView(
 }
 
 void GlobeCamera::orbit(const std::optional<glm::dvec3>& pivot, double deltaHeadingRad, double deltaPitchRad) {
+    if (_mode != SceneMode::Scene3D) {
+        const glm::dvec3 target = _projection.project(_targetLonRad, _targetLatRad, _targetHeight);
+        rotateViewMap(_tracking ? target : pivot.value_or(target), deltaHeadingRad, deltaPitchRad, kMaxTiltPitchRad);
+        return;
+    }
     // A tracked target is the only thing to orbit.
     rotateView(_tracking ? targetEcef() : pivot.value_or(targetEcef()), deltaHeadingRad, deltaPitchRad, kMaxTiltPitchRad);
 }
 
 void GlobeCamera::look(double deltaHeadingRad, double deltaPitchRad) {
+    if (_mode != SceneMode::Scene3D) {
+        if (_mode == SceneMode::Scene2D) {
+            // Nothing to look at but the map: turn it.
+            orbit(std::nullopt, deltaHeadingRad, 0.0);
+        } else if (_tracking) {
+            orbit(std::nullopt, deltaHeadingRad, deltaPitchRad);
+        } else {
+            rotateViewMap(_mapPos, deltaHeadingRad, deltaPitchRad, kMaxPitchRad);
+        }
+        return;
+    }
     if (_tracking) {
         rotateView(targetEcef(), deltaHeadingRad, deltaPitchRad, kMaxTiltPitchRad);
         return;
@@ -203,7 +415,9 @@ void GlobeCamera::zoom(const std::optional<glm::dvec3>& toward, double factor) {
     const double distance = _distanceMeters;
     double fraction = 1.0 - std::clamp(distance * factor, _limits.minDistanceMeters, _limits.maxDistanceMeters) / distance;
 
-    glm::dvec3 position = _positionEcef;
+    const bool flat = _mode != SceneMode::Scene3D;
+    const glm::dvec3 forwardDir = flat ? _mapForward : _forwardEcef;
+    glm::dvec3 position = flat ? _mapPos : _positionEcef;
     if (toward && !_tracking) {
         const glm::dvec3 toPoint = *toward - position;
         const double length = glm::length(toPoint);
@@ -215,9 +429,13 @@ void GlobeCamera::zoom(const std::optional<glm::dvec3>& toward, double factor) {
             position += toPoint * fraction;
         }
     } else {
-        position += _forwardEcef * (distance * fraction);
+        position += forwardDir * (distance * fraction);
     }
     const double newDistance = distance * (1.0 - fraction);
+    if (flat) {
+        setPoseMap(position + forwardDir * newDistance, forwardDir, newDistance);
+        return;
+    }
     setPose(position + _forwardEcef * newDistance, _forwardEcef, newDistance);
 }
 
@@ -265,7 +483,19 @@ void GlobeCamera::update(double deltaTimeSeconds) {
         const double logDistance = std::log(std::max(a.distanceMeters, 1e-3)) * (1.0 - e) +
                                    std::log(std::max(b.distanceMeters, 1e-3)) * e;
         view.distanceMeters = std::exp(logDistance) + 0.3 * arc * 4.0 * e * (1.0 - e);
-        setView(view);
+        if (flight.modeTween) {
+            // The pose glides into what the new mode needs; no constraint
+            // applies until it has arrived.
+            const SceneMode mode = _mode;
+            _mode                = SceneMode::Scene3D;
+            setView(view);
+            _mode = mode;
+            if (t >= 1.0) {
+                setView(view);
+            }
+        } else {
+            setView(view);
+        }
 
         if (t >= 1.0) {
             _flight.reset();
@@ -313,6 +543,22 @@ void GlobeCamera::translate(const glm::dvec3& deltaEcef) {
 }
 
 void GlobeCamera::applyCollision() {
+    if (_mode == SceneMode::Scene2D) {
+        return; // looking straight down at a flat map: nothing to collide with
+    }
+    if (_mode == SceneMode::ColumbusView) {
+        if (!_limits.collisionDetection || !_surfaceHeightBelow || _mapAltitude > _limits.collisionCheckHeightMeters) {
+            return;
+        }
+        const double required = *_surfaceHeightBelow + _limits.collisionClearanceMeters;
+        if (_mapPos.z >= required) {
+            return;
+        }
+        // Lifting the camera is lifting its look-at point by as much.
+        _targetHeight += required - _mapPos.z;
+        recomputePose();
+        return;
+    }
     if (!_limits.collisionDetection || !_surfaceHeightBelow ||
         _altitudeMeters > _limits.collisionCheckHeightMeters) {
         return;
@@ -332,6 +578,17 @@ void GlobeCamera::moveTarget(double right, double forward) {
     const double sinH = std::sin(_headingRad);
     const double north = forward * cosH - right * sinH;
     const double east = forward * sinH + right * cosH;
+    if (_mode != SceneMode::Scene3D) {
+        // Angles of arc become meters on the map.
+        const double radius = CesiumGeospatial::Ellipsoid::WGS84.getMaximumRadius();
+        glm::dvec3 target = _projection.project(_targetLonRad, _targetLatRad, _targetHeight);
+        target.x += east * radius;
+        target.y += north * radius;
+        const CesiumGeospatial::Cartographic carto = _projection.unproject(target);
+        _targetLonRad = wrapLongitude(carto.longitude);
+        _targetLatRad = std::clamp(carto.latitude, -maxLatitudeRad(), maxLatitudeRad());
+        return;
+    }
     const double cosLat = std::max(0.05, std::cos(_targetLatRad));
     _targetLatRad = std::clamp(_targetLatRad + north, -kMaxLatRad, kMaxLatRad);
     _targetLonRad = wrapLongitude(_targetLonRad + east / cosLat);
@@ -375,6 +632,13 @@ void GlobeCamera::recomputePose() {
     // Place camera at distance behind target along -forward.
     _positionEcef = targetEcef - _forwardEcef * _distanceMeters;
 
+    // The same pose on the map: the target projected, the same angles around it
+    // with east, north and up now being the map's x, y and z.
+    const glm::dvec3 forwardMap(forwardEnu.x, forwardEnu.y, forwardEnu.z);
+    _mapForward = glm::normalize(forwardMap);
+    _mapUp = glm::normalize(glm::cross(rightEnu, forwardMap));
+    _mapPos = _projection.project(_targetLonRad, _targetLatRad, _targetHeight) - _mapForward * _distanceMeters;
+
     updateNearFarPlanes();
 }
 
@@ -382,6 +646,7 @@ void GlobeCamera::updateNearFarPlanes() {
     const auto& ellipsoid = CesiumGeospatial::Ellipsoid::WGS84;
     const auto carto = ellipsoid.cartesianToCartographic(_positionEcef);
     _altitudeMeters = carto ? std::max(1.0, carto->height) : _distanceMeters;
+    _eyeHeight = carto ? carto->height : _distanceMeters;
 
     // Adaptive near plane: small enough to avoid clipping nearby geometry,
     // large enough at orbital heights to preserve 24-bit depth buffer precision.
@@ -399,6 +664,19 @@ void GlobeCamera::updateNearFarPlanes() {
         std::max(horizon + peakHorizon, _nearPlane * 10000.0),
         10000.0,
         100000000.0);
+
+    // The flat map has no horizon: the far plane only has to reach the farthest
+    // ground worth drawing. Looking straight down (2D) everything is about one
+    // orbit distance away.
+    _mapAltitude = std::max(1.0, _mapPos.z);
+    if (_mode == SceneMode::Scene2D) {
+        _mapAltitude = std::max(1.0, _distanceMeters);
+        _mapNear = std::max(0.5, _distanceMeters * 0.05);
+        _mapFar = std::max(_mapNear * 100.0, _distanceMeters * 20.0);
+    } else {
+        _mapNear = std::clamp(_mapAltitude * 0.01, 0.5, 100000.0);
+        _mapFar = std::clamp(std::max(_mapAltitude * 400.0, _mapNear * 10000.0), 10000.0, 100000000.0);
+    }
 }
 
 double GlobeCamera::getTargetLongitudeDeg() const noexcept {
@@ -503,8 +781,17 @@ Cesium3DTilesSelection::ViewState GlobeCamera::createCesiumViewState(
     const double aspect = w / h;
     const double horizontalFovRad = 2.0 * std::atan(std::tan(_verticalFovRad * 0.5) * aspect);
 
+    // On a map everything looks 1 / cos(latitude) larger than on the globe at the
+    // same orbit distance, so choose tiles as if the camera were that much
+    // closer to the look-at point.
+    glm::dvec3 position = _positionEcef;
+    if (_mode != SceneMode::Scene3D) {
+        const double scale = _projection.scaleAtLatitude(_targetLatRad);
+        position = targetEcef() - _forwardEcef * (_distanceMeters / scale);
+    }
+
     return Cesium3DTilesSelection::ViewState(
-        _positionEcef,
+        position,
         _forwardEcef,
         _upEcef,
         glm::dvec2(w, h),

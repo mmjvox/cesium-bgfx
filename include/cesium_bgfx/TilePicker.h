@@ -66,6 +66,12 @@ public:
         uint32_t viewportHeight,
         const std::vector<Cesium3DTilesSelection::Tile::ConstPointer>& renderedTiles);
 
+    // The same for an ECEF ray: the nearest tile triangle, else the ellipsoid.
+    static PickResult pickRay(
+        const glm::dvec3& originEcef,
+        const glm::dvec3& directionEcef,
+        const std::vector<Cesium3DTilesSelection::Tile::ConstPointer>& renderedTiles);
+
     // Distance (metres) along a ray to the nearest triangle of the rendered
     // tiles, or nothing if it hits none. Cheap enough to call a few times per
     // second: tiles the ray misses are skipped by their bounding volumes.
