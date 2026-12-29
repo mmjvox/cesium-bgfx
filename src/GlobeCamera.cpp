@@ -266,6 +266,10 @@ void GlobeCamera::update(double deltaTimeSeconds) {
     applyCollision();
 }
 
+void GlobeCamera::translate(const glm::dvec3& deltaEcef) {
+    setPose(targetEcef() + deltaEcef, _forwardEcef, _distanceMeters);
+}
+
 void GlobeCamera::applyCollision() {
     if (!_limits.collisionDetection || !_surfaceHeightBelow ||
         _altitudeMeters > _limits.collisionCheckHeightMeters) {

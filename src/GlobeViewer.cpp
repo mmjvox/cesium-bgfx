@@ -243,6 +243,8 @@ struct GlobeViewer::Impl {
     PickResult lastPick;
     uint64_t groundVersion = 0;
     double surfaceSampleTimer = 0.0;
+    // Last camera position known to be above the surface (for collision sweeps).
+    std::optional<glm::dvec3> lastSafePosition;
     std::vector<Cesium3DTilesSelection::Tile::ConstPointer> lastRenderedTiles;
 };
 
@@ -707,6 +709,7 @@ void GlobeViewer::Impl::sampleSurface(double deltaTime) {
 
     if (lastRenderedTiles.empty()) {
         camera.setSurfaceHeightBelow(std::nullopt);
+        lastSafePosition.reset();
         return;
     }
 
@@ -720,17 +723,62 @@ void GlobeViewer::Impl::sampleSurface(double deltaTime) {
     }
 
     camera.setSurfaceHeightBelow(std::nullopt);
-    if (controls.enabled && controls.enableCollisionDetection && altitude < controls.collisionCheckHeight) {
-        // Look down from above the camera, so a camera already under the
-        // surface is found too.
-        const glm::dvec3 up    = camera.getLocalUpEcef();
-        const double probe     = 100.0 + 0.2 * altitude;
-        const glm::dvec3 start = position + up * probe;
-        if (const auto distance = TilePicker::castRay(start, -up, lastRenderedTiles)) {
-            if (const auto carto = ellipsoid.cartesianToCartographic(start - up * *distance)) {
-                camera.setSurfaceHeightBelow(carto->height);
+    if (!(controls.enabled && controls.enableCollisionDetection && altitude < controls.collisionCheckHeight)) {
+        lastSafePosition.reset();
+        return;
+    }
+
+    // 1. Sweep from the last position known to be above the surface to where the
+    //    camera is now. The camera can move further than the downward probe
+    //    below reaches between two samples (fast flight, steep slopes); if it
+    //    went through the surface, put it back just before it. Longer jumps are
+    //    teleports (fly-to, set view), not movement through the terrain.
+    constexpr double kMaxSweepMeters = 5000.0;
+    glm::dvec3 current = position;
+    if (lastSafePosition) {
+        const glm::dvec3 delta = current - *lastSafePosition;
+        const double length    = glm::length(delta);
+        if (length > kMaxSweepMeters) {
+            lastSafePosition.reset();
+        } else if (length > 1e-3) {
+            const glm::dvec3 direction = delta / length;
+            const auto hit             = TilePicker::castRay(*lastSafePosition, direction, lastRenderedTiles);
+            if (hit && *hit < length) {
+                const double back = std::max(0.0, *hit - controls.collisionClearance);
+                camera.translate(*lastSafePosition + direction * back - current);
+                current = camera.getPositionEcef();
             }
         }
+    }
+
+    // 2. Height of the surface straight below. Look down from above the camera,
+    //    so a camera already under the surface is found too; if it is buried
+    //    deeper than that, look down from above the highest terrain instead.
+    //    No height is assumed for the ground, so places below sea level (the Dead
+    //    Sea, ocean trenches with bathymetry) work like any other.
+    const auto currentCarto = ellipsoid.cartesianToCartographic(current);
+    const glm::dvec3 up     = ellipsoid.geodeticSurfaceNormal(current);
+    const double probe      = 100.0 + 0.2 * altitude;
+    std::optional<double> surfaceHeight;
+    auto probeFrom = [&](const glm::dvec3& start) {
+        if (const auto distance = TilePicker::castRay(start, -up, lastRenderedTiles)) {
+            if (const auto carto = ellipsoid.cartesianToCartographic(start - up * *distance)) {
+                surfaceHeight = carto->height;
+            }
+        }
+    };
+    probeFrom(current + up * probe);
+    constexpr double kTerrainTop = 12000.0;
+    if (!surfaceHeight && currentCarto && currentCarto->height < kTerrainTop) {
+        probeFrom(ellipsoid.cartographicToCartesian(
+            CesiumGeospatial::Cartographic(currentCarto->longitude, currentCarto->latitude, kTerrainTop)));
+    }
+    camera.setSurfaceHeightBelow(surfaceHeight);
+
+    // The position is safe to come back to when it is above the surface (or the
+    // surface is unknown).
+    if (!surfaceHeight || (currentCarto && currentCarto->height >= *surfaceHeight + 0.5 * controls.collisionClearance)) {
+        lastSafePosition = current;
     }
 }
 

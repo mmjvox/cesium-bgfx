@@ -63,6 +63,9 @@ public:
     double getGroundHeight() const noexcept { return _groundHeight; }
     // Height of the surface straight below the camera, if known. The camera is
     // kept above it when collision detection is on.
+    // Moves the camera (and its look-at point) by `deltaEcef`, keeping its
+    // orientation. Used to push it back out of terrain it has moved into.
+    void translate(const glm::dvec3& deltaEcef);
     void setSurfaceHeightBelow(std::optional<double> heightMeters) noexcept { _surfaceHeightBelow = heightMeters; }
 
     // Point where the ray through a pixel meets the ellipsoid raised by

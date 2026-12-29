@@ -677,6 +677,48 @@ void collisionTests() {
     check(near(high.getAltitudeMeters(), highAltitude, 1e-6), "no collision check above collisionCheckHeight");
 }
 
+// Below sea level: no height is assumed for the ground.
+void deepPlaceTests() {
+    const auto heightOf = [](const GlobeCamera& c) {
+        return CesiumGeospatial::Ellipsoid::WGS84.cartesianToCartographic(c.getPositionEcef())->height;
+    };
+
+    // Dead Sea shore (-430 m): a camera below the floor is lifted to it...
+    GlobeCamera lake;
+    lake.setTarget(35.5, 31.5, -460.0, 50.0, 0.0, -10.0);
+    check(heightOf(lake) < -430.0, "deep test camera starts under the floor");
+    lake.setSurfaceHeightBelow(-430.0);
+    lake.update(kFrame);
+    check(near(heightOf(lake), -430.0 + lake.getLimits().collisionClearanceMeters, 1e-3),
+          "camera is lifted to a floor below sea level");
+
+    // ...and one above it is left alone.
+    GlobeCamera above;
+    above.setTarget(35.5, 31.5, -400.0, 50.0, 0.0, -10.0);
+    const double before = heightOf(above);
+    above.setSurfaceHeightBelow(-430.0);
+    above.update(kFrame);
+    check(near(heightOf(above), before, 1e-6), "camera above a deep floor is not moved");
+
+    // An ocean trench floor at -10900 m.
+    GlobeCamera trench;
+    trench.setTarget(142.2, 11.3, -10950.0, 30.0, 0.0, -5.0);
+    trench.setSurfaceHeightBelow(-10900.0);
+    trench.update(kFrame);
+    check(heightOf(trench) >= -10900.0 + trench.getLimits().collisionClearanceMeters - 1e-3,
+          "camera is kept above a trench floor");
+
+    // translate() moves the camera by the given vector and keeps its orientation.
+    GlobeCamera mover;
+    mover.setTarget(10.0, 20.0, 100.0, 500.0, 30.0, -20.0);
+    const glm::dvec3 start = mover.getPositionEcef();
+    const glm::dvec3 forward = mover.getForwardEcef();
+    const glm::dvec3 delta = mover.getLocalUpEcef() * 25.0;
+    mover.translate(delta);
+    check(glm::length(mover.getPositionEcef() - (start + delta)) < 1e-4, "translate moves the camera");
+    check(glm::dot(mover.getForwardEcef(), forward) > 0.999999, "translate keeps the heading and pitch");
+}
+
 void miscTests() {
     GlobeCamera camera;
 
@@ -720,6 +762,7 @@ int main() {
     touchTests();
     flightTests();
     collisionTests();
+    deepPlaceTests();
     miscTests();
     if (failures == 0) {
         std::printf("camera tests passed\n");
