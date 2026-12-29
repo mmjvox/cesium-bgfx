@@ -204,6 +204,13 @@ bool BgfxContext::init(const GlobeViewerConfig& config, Window& window) {
         return false;
     }
 
+    if (bgfx::getRendererType() == bgfx::RendererType::Noop && config.hardware.rendererType != bgfx::RendererType::Noop) {
+        std::fprintf(stderr,
+                     "Warning: no usable graphics device was found, so bgfx fell back to its null renderer: "
+                     "nothing will be drawn. (On a virtual machine this usually means there is no GPU "
+                     "acceleration: Metal, Vulkan or OpenGL are unavailable.)\n");
+    }
+
     // Reversed-Z with a float depth buffer, unless that would cost MSAA samples.
     _reversedZ = false;
     if (_headless) {
