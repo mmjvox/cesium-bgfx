@@ -1,5 +1,5 @@
 // What the headless renderer reports, and that the backend conventions the shaders adapt to
-// (clip depth range, texture origin) match the backend. Skips (77) without a Vulkan device.
+// (clip depth range, texture origin) match the backend. Skips (77) without a headless-capable device.
 #include <cesium_bgfx/BgfxContext.h>
 #include <cesium_bgfx/OffscreenWindow.h>
 
@@ -13,7 +13,7 @@ int main() {
     OffscreenWindow window(320, 200);
     BgfxContext context;
     if (!context.init(config, window)) {
-        std::fprintf(stderr, "SKIP: no headless Vulkan device\n");
+        std::fprintf(stderr, "SKIP: no headless device\n");
         return 77;
     }
     int failures = 0;
@@ -33,9 +33,11 @@ int main() {
     check(context.isHeadless(), "the context is headless");
     check(bgfx::isValid(context.outputTarget()), "an offscreen target exists");
     check(r.supported, "the backend meets the requirements");
-    check(r.rendererType == bgfx::RendererType::Vulkan, "headless uses Vulkan");
+    check(r.rendererType == bgfx::RendererType::Vulkan || r.rendererType == bgfx::RendererType::Metal ||
+              r.rendererType == bgfx::RendererType::Direct3D11 || r.rendererType == bgfx::RendererType::Direct3D12,
+          "headless uses Vulkan, Metal or Direct3D");
     // Vulkan: depth 0..1, origin top-left. The shaders and projections read these flags.
-    check(!r.homogeneousDepth && !r.originBottomLeft, "Vulkan conventions (depth 0..1, origin top-left)");
+    check(!r.homogeneousDepth && !r.originBottomLeft, "Vulkan / Metal / Direct3D conventions (depth 0..1, origin top-left)");
     check(context.isReversedZ() == (context.getDepthFormat() == bgfx::TextureFormat::D32F), "reversed-Z follows the depth format");
     check(context.getWidth() == 320 && context.getHeight() == 200, "target size");
     window.resize(400, 240);

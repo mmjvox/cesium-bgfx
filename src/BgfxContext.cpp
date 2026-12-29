@@ -147,10 +147,16 @@ bool BgfxContext::init(const GlobeViewerConfig& config, Window& window) {
     init.type = config.hardware.rendererType;
     if (_headless) {
         if (init.type == bgfx::RendererType::Count) {
+#if defined(__APPLE__)
+            init.type = bgfx::RendererType::Metal;
+#elif defined(_WIN32)
+            init.type = bgfx::RendererType::Direct3D11;
+#else
             init.type = bgfx::RendererType::Vulkan;
+#endif
         }
-        if (init.type != bgfx::RendererType::Vulkan && init.type != bgfx::RendererType::Noop) {
-            std::fprintf(stderr, "Headless rendering needs the Vulkan renderer (the window has no native handle).\n");
+        if (init.type == bgfx::RendererType::OpenGL || init.type == bgfx::RendererType::OpenGLES) {
+            std::fprintf(stderr, "Headless rendering needs a renderer that can run without a window (not OpenGL).\n");
             _window = nullptr;
             return false;
         }
@@ -187,6 +193,16 @@ bool BgfxContext::init(const GlobeViewerConfig& config, Window& window) {
     }
 
     _bgfxInitialized = true;
+
+    // A headless request never degrades to the null renderer unless asked for: callers (and tests)
+    // must see that there is no usable device.
+    if (_headless && bgfx::getRendererType() == bgfx::RendererType::Noop && config.hardware.rendererType != bgfx::RendererType::Noop) {
+        std::fprintf(stderr, "No usable renderer for headless rendering on this machine.\n");
+        bgfx::shutdown();
+        _bgfxInitialized = false;
+        _window = nullptr;
+        return false;
+    }
 
     // Reversed-Z with a float depth buffer, unless that would cost MSAA samples.
     _reversedZ = false;

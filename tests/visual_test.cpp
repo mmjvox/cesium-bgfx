@@ -235,7 +235,7 @@ int main(int argc, char** argv) {
         scene.setup(viewer);
     }
     if (!viewer.initialize()) {
-        std::fprintf(stderr, "SKIP: no headless renderer available (Vulkan device needed)\n");
+        std::fprintf(stderr, "SKIP: no headless renderer available (a Vulkan, Metal or Direct3D device is needed)\n");
         return kSkip;
     }
     uint32_t frames = 0;

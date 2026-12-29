@@ -6,6 +6,8 @@
 #include <cesium_bgfx/VectorMath.h>
 
 #include <charconv>
+#include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <optional>
 #include <cstdint>
@@ -122,13 +124,22 @@ struct VectorArgs {
 template <typename T>
 bool parseNumber(const std::string& text, T& out) {
     T value{};
-    const char* end = text.data() + text.size();
-    const auto [ptr, ec] = std::from_chars(text.data(), end, value);
-    if (ec != std::errc() || ptr != end) {
-        return false;
-    }
     if constexpr (std::is_floating_point_v<T>) {
-        if (!std::isfinite(value)) {
+        // Floating-point std::from_chars is missing from some libc++ versions (Apple's).
+        if (text.empty() || std::isspace(static_cast<unsigned char>(text[0]))) {
+            return false;
+        }
+        errno = 0;
+        char* stop = nullptr;
+        const double parsed = std::strtod(text.c_str(), &stop);
+        if (errno != 0 || stop != text.c_str() + text.size() || !std::isfinite(parsed)) {
+            return false;
+        }
+        value = static_cast<T>(parsed);
+    } else {
+        const char* end = text.data() + text.size();
+        const auto [ptr, ec] = std::from_chars(text.data(), end, value);
+        if (ec != std::errc() || ptr != end) {
             return false;
         }
     }
