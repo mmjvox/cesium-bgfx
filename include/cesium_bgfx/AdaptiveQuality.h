@@ -21,6 +21,16 @@ public:
     // the screen-space error to use from now on.
     double update(double frameSeconds);
 
+    // Visual effects (shadows, post-processing) are shed before the tiles are
+    // made coarser, and restored once there is headroom. Only while `active`
+    // (some effect is on) and AdaptiveQualitySettings::adaptEffects is set.
+    void setEffectsAdaptive(bool active);
+    // 0 = every effect the settings allow, up to kMaxEffectsLevel = the cheapest
+    // frame: 1 drops SSAO and soft shadows, 2 also bloom and shadows, 3 all
+    // post-processing.
+    int effectsLevel() const noexcept { return _effectsLevel; }
+    static constexpr int kMaxEffectsLevel = 3;
+
     double screenSpaceError() const noexcept { return _sse; }
     double averageFrameSeconds() const noexcept { return _lastAverage; }
 
@@ -41,6 +51,14 @@ private:
     double _probeAfter = 10.0;
     bool _probing = false;
     double _sseBeforeProbe = 0.0;
+
+    // Effects shedding.
+    bool _adaptEffectsSetting = false;
+    bool _effectsActive = false;
+    int _effectsLevel = 0;
+    bool _effectsProbing = false;
+    double _effectsProbeAfter = 20.0;
+    double _effectsStableSeconds = 0.0;
 };
 
 } // namespace cesium_bgfx

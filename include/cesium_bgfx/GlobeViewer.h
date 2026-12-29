@@ -3,6 +3,7 @@
 #include <cesium_bgfx/Clock.h>
 #include <cesium_bgfx/EntityManager.h>
 #include <cesium_bgfx/GlobeViewerConfig.h>
+#include <cesium_bgfx/PostProcessStage.h>
 #include <cesium_bgfx/TilePicker.h>
 #include <cesium_bgfx/Export.h>
 #include <cesium_bgfx/GlobeCamera.h>
@@ -144,6 +145,25 @@ public:
     bool setStyle(const std::string& json, std::string* error = nullptr);
     bool setStyleSettings(const TilesetStyleSettings& style);
     bool setPointCloudSettings(const PointCloudSettings& points);
+    // --- Visual effects ---------------------------------------------------------
+    // Cascaded shadow maps, the ocean, the atmosphere, clouds, night lights and the
+    // HDR post-processing chain. Each takes effect on the next frame; what is
+    // drawn is also limited by the quality preset (QualitySettings::effects) and
+    // by the adaptive quality controller, which sheds effects first when the frame
+    // rate drops (AdaptiveQualitySettings::adaptEffects).
+    bool setShadowSettings(const ShadowSettings& shadows);
+    bool setOceanSettings(const OceanSettings& ocean); // enabling it or the water mask restarts the tileset
+    bool setAtmosphereSettings(const AtmosphereSettings& atmosphere);
+    bool setCloudSettings(const CloudSettings& clouds);
+    bool setNightLightsSettings(const NightLightsSettings& lights);
+    bool setPostProcessSettings(const PostProcessSettings& postProcess);
+    // Custom post-processing stages, run in the order added after tone mapping
+    // (see PostProcessStage). The viewer shares ownership; change a stage's
+    // parameters or enable / disable it from any thread.
+    void addPostProcessStage(std::shared_ptr<PostProcessStage> stage);
+    bool removePostProcessStage(const std::shared_ptr<PostProcessStage>& stage);
+    void clearPostProcessStages();
+
     bool setClippingPlanes(const ClippingPlaneCollection& planes);
     bool setClippingPolygons(const ClippingPolygonCollection& polygons);
 

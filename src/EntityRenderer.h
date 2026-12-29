@@ -65,6 +65,10 @@ public:
     // particle systems that run in real time.
     void setTime(const JulianDate& simulationTime, double wallSeconds);
 
+    // Called before every ground fill is drawn: sets the shadow receiver state
+    // (uniforms and the shadow atlas) for the draw that follows.
+    void setShadowBinder(std::function<void()> binder);
+
     // Draws into `view` (depth-tested against what is already there).
     // `windowWidth/Height` are in the units of mouse positions, the
     // framebuffer size in pixels. `scene` says whether to draw on the globe, the

@@ -24,7 +24,16 @@ AdaptiveQualityController::AdaptiveQualityController(
       _max(std::max(settings.maxScreenSpaceError, baseScreenSpaceError)),
       _targetFrame(1.0 / std::max(targetFps, 1.0)),
       _sse(baseScreenSpaceError),
-      _probeAfter(kProbeAfterStart) {}
+      _probeAfter(kProbeAfterStart),
+      _adaptEffectsSetting(settings.adaptEffects) {}
+
+void AdaptiveQualityController::setEffectsAdaptive(bool active) {
+    _effectsActive = active && _adaptEffectsSetting;
+    if (!_effectsActive) {
+        _effectsLevel = 0;
+        _effectsProbing = false;
+    }
+}
 
 double AdaptiveQualityController::update(double frameSeconds) {
     _windowSeconds += frameSeconds;
@@ -47,7 +56,16 @@ double AdaptiveQualityController::update(double frameSeconds) {
     }
     _lastAverage = average;
 
-    if (average > _targetFrame * kSlowFactor) {
+    if (average > _targetFrame * kSlowFactor && _effectsActive && (_effectsProbing || _effectsLevel < kMaxEffectsLevel)) {
+        // Effects go first: they cost the most per pixel and show the least.
+        if (_effectsProbing) {
+            _effectsProbeAfter = std::min(_effectsProbeAfter * 2.0, kProbeAfterMax);
+            _effectsProbing = false;
+        }
+        _effectsLevel = std::min(_effectsLevel + 1, kMaxEffectsLevel);
+        _effectsStableSeconds = 0.0;
+        _stableSeconds = 0.0;
+    } else if (average > _targetFrame * kSlowFactor) {
         if (_probing) {
             // Sharper was too much: go back and wait longer before retrying.
             _sse = _sseBeforeProbe;
@@ -66,7 +84,19 @@ double AdaptiveQualityController::update(double frameSeconds) {
         // On target. With vsync the frame time cannot show headroom, so try
         // one sharper step now and then.
         _probing = false;
+        _effectsProbing = false;
         _stableSeconds += elapsed;
+        if (_effectsActive && _effectsLevel > 0 && _sse <= _base) {
+            // Tiles are as sharp as they get: try getting an effect back.
+            _effectsStableSeconds += elapsed;
+            if (_effectsStableSeconds >= _effectsProbeAfter) {
+                --_effectsLevel;
+                _effectsProbing = true;
+                _effectsStableSeconds = 0.0;
+            }
+        } else {
+            _effectsStableSeconds = 0.0;
+        }
         if (_sse > _base && _stableSeconds >= _probeAfter) {
             _sseBeforeProbe = _sse;
             _sse = std::max(_base, _sse / (kSharpenStep * 1.05));

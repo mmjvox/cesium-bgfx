@@ -37,7 +37,7 @@ public:
     // View ids after the main (0), blended (1) and entity (2) views.
     static constexpr bgfx::ViewId kPointView   = 3; // offscreen points for eye-dome lighting
     static constexpr bgfx::ViewId kEdlView     = 4; // the lit points, composited into the back buffer
-    static constexpr bgfx::ViewId kDividerView = 5;
+    static constexpr bgfx::ViewId kDividerView = 64; // after every post-processing pass (PostProcess::kOverlayView)
 
     bool init(BgfxContext& context);
     void shutdown();

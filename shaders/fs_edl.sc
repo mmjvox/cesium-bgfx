@@ -5,6 +5,7 @@ $input v_texcoord0
 // and shapes readable), and writes the result with the points' own depth so the
 // globe and the models in front of them still hide them.
 #include <bgfx_shader.sh>
+#include "hdr.sh"
 
 SAMPLER2D(s_edlColor, 0);
 SAMPLER2D(s_edlDepth, 1);
@@ -46,5 +47,5 @@ void main()
     vec4 clip = mul(u_proj, vec4(0.0, 0.0, -depth, 1.0));
     float z = clip.z / clip.w;
     gl_FragDepth = u_edlParams2.x > 0.5 ? z * 0.5 + 0.5 : z;
-    gl_FragColor = vec4(color.rgb * shade, 1.0);
+    gl_FragColor = vec4(uiColor(color.rgb * shade), 1.0);
 }

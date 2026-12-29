@@ -22,6 +22,10 @@
 #include <cesium_bgfx/EntityPicker.h>
 #include <cesium_bgfx/VectorMath.h>
 #include "AdvancedRenderer.h"
+#include "EffectsPlanner.h"
+#include "OceanState.h"
+#include "PostProcess.h"
+#include "ShadowRenderer.h"
 #include "EntityRenderer.h"
 #include "ImageryOverlayFactory.h"
 #include "SceneUniforms.h"
@@ -30,12 +34,14 @@
 #include <cesium_bgfx/HardwareProbe.h>
 #include <cesium_bgfx/GlobeViewer.h>
 #include <cesium_bgfx/InputController.h>
+#include <cesium_bgfx/PostProcessStage.h>
 #include <cesium_bgfx/SkyRenderer.h>
 #include <cesium_bgfx/ThreadPoolTaskProcessor.h>
 #include <cesium_bgfx/TilePicker.h>
 #include <cesium_bgfx/Window.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -201,6 +207,15 @@ struct GlobeViewer::Impl {
     GlobeViewerConfig config;
     BgfxContext bgfxContext;
     SkyRenderer skyRenderer;
+    // Visual effects: cascaded shadow maps, the HDR post-processing chain, the ocean.
+    ShadowRenderer shadows;
+    PostProcess postProcess;
+    OceanState ocean;
+    bgfx::ProgramHandle depthProgram = BGFX_INVALID_HANDLE; // eye-depth pre-pass (SSAO, edge detection)
+    bgfx::UniformHandle uHdrParams   = BGFX_INVALID_HANDLE;
+    std::vector<std::shared_ptr<PostProcessStage>> postStages; // guarded by `mutex`
+    EffectsPlan effectsPlan;
+    uint32_t frameCounter = 0;
     EntityManager entityManager;
     EntityRenderer entityRenderer;
     // The simulation clock (thread-safe by itself) and what follows from it.
@@ -448,6 +463,7 @@ void GlobeViewer::Impl::createTileset() {
     // Siblings outside the view cost bandwidth without adding detail on screen
     // (CesiumJS does not preload them either).
     tilesetOptions.preloadSiblings = false;
+    tilesetOptions.contentOptions.enableWaterMask = config.ocean.enabled && config.ocean.useWaterMask;
     tilesetOptions.contentOptions.ktx2TranscodeTargets =
         cesium_bgfx::BgfxPrepareRendererResources::queryKtx2TranscodeTargets();
     tilesetOptions.loadErrorCallback = [](const Cesium3DTilesSelection::TilesetLoadFailureDetails& details) {
@@ -572,7 +588,9 @@ bool GlobeViewer::Impl::apply(GlobeViewerConfig next) {
     const bool sourceChanged = next.source.tilesetUrl != old.source.tilesetUrl ||
                                next.source.ionAssetId != old.source.ionAssetId ||
                                next.source.ionAccessToken != old.source.ionAccessToken;
-    const bool rebuild       = sourceChanged || next.hardware.diskCache != old.hardware.diskCache;
+    // The terrain's water mask is requested when the tileset is created.
+    const bool waterMaskChanged = next.ocean.enabled != old.ocean.enabled || next.ocean.useWaterMask != old.ocean.useWaterMask;
+    const bool rebuild       = sourceChanged || next.hardware.diskCache != old.hardware.diskCache || waterMaskChanged;
     bool layersChanged = false;
     {
         const auto before = combinedLayers(old);
@@ -746,6 +764,30 @@ bool GlobeViewer::Impl::initialize() {
     if (!skyRenderer.init(bgfxContext)) {
         std::fprintf(stderr, "Failed to initialize SkyRenderer.\n");
     }
+    if (!shadows.init(bgfxContext) || !shadows.supported()) {
+        std::fprintf(stderr, "Note: shadow maps are not available on this renderer.\n");
+    }
+    if (!postProcess.init(bgfxContext) || !postProcess.supported()) {
+        std::fprintf(stderr, "Note: the HDR post-processing chain is not available on this renderer.\n");
+    }
+    ocean.init();
+    depthProgram = bgfxContext.loadProgram("vs_depth", "fs_shadow");
+    uHdrParams   = bgfx::createUniform("u_hdrParams", bgfx::UniformType::Vec4);
+    {
+        // The shadow cascades are drawn before the scene, whatever their view ids.
+        std::array<bgfx::ViewId, PostProcess::kOverlayView + 1> order{};
+        size_t n = 0;
+        order[n++] = ShadowRenderer::kClearView;
+        for (uint32_t i = 0; i < 4; ++i) {
+            order[n++] = ShadowRenderer::cascadeView(i);
+        }
+        for (bgfx::ViewId v = 0; v <= PostProcess::kOverlayView; ++v) {
+            if (v < ShadowRenderer::kClearView || v > ShadowRenderer::cascadeView(3)) {
+                order[n++] = v;
+            }
+        }
+        bgfx::setViewOrder(0, static_cast<uint16_t>(n), order.data());
+    }
 
     uTexColor = bgfx::createUniform("s_texColor", bgfx::UniformType::Sampler);
     uTexMR    = bgfx::createUniform("s_texMetallicRoughness", bgfx::UniformType::Sampler);
@@ -782,6 +824,7 @@ bool GlobeViewer::Impl::initialize() {
         std::fprintf(stderr, "Warning: advanced rendering (styles, clipping, point clouds) failed to initialize.\n");
     }
     advanced.setConfig(config);
+    entityRenderer.setShadowBinder([this]() { shadows.bindReceiver(pRendererResources->getFallbackWhiteTexture()); });
     createTileset();
 
     // 5. Set up double-precision WGS84 globe camera.
@@ -1209,11 +1252,75 @@ bool GlobeViewer::Impl::renderFrame() {
         proj = glm::mat4(GlobeCamera::makePerspective(camera.getVerticalFovRad(), aspect, nearP, farP,
                                                       homogeneousDepth, bgfxContext.isReversedZ()));
     }
-    for (const bgfx::ViewId view : {kMainView, kBlendView, kVectorView}) {
+    for (const bgfx::ViewId view : {kMainView, kBlendView, kVectorView, SkyRenderer::kCloudView}) {
         bgfx::setViewTransform(view, glm::value_ptr(viewRte), glm::value_ptr(proj));
         bgfx::setViewRect(view, 0, 0, static_cast<uint16_t>(width), static_cast<uint16_t>(height));
     }
     bgfx::touch(kMainView);
+
+    // --- Visual effects of this frame: what the config asks for, the quality
+    // preset allows and the adaptive controller has not shed.
+    std::vector<std::shared_ptr<PostProcessStage>> customStages;
+    {
+        std::lock_guard<std::mutex> stageLock(mutex);
+        customStages = postStages;
+    }
+    EffectsContext fxContext;
+    fxContext.globeOnly            = blend <= 0.0 && camera.getSceneMode() == SceneMode::Scene3D;
+    fxContext.cameraAltitude       = camera.getAltitudeMeters();
+    fxContext.postProcessSupported = postProcess.supported();
+    for (const auto& stage : customStages) {
+        fxContext.customStageNeedsDepth = fxContext.customStageNeedsDepth || (stage && stage->enabled() && stage->usesDepth());
+    }
+    if (adaptiveQuality) {
+        adaptiveQuality->setEffectsAdaptive(planEffects(config, fxContext).anySheddable());
+        fxContext.adaptiveLevel = adaptiveQuality->effectsLevel();
+    }
+    effectsPlan = planEffects(config, fxContext);
+
+    PostProcess::Frame postFrame;
+    postFrame.width          = width;
+    postFrame.height         = height;
+    postFrame.view           = viewRte;
+    postFrame.proj           = proj;
+    postFrame.verticalFovRad = camera.getVerticalFovRad();
+    postFrame.seconds        = wallSeconds;
+    postFrame.frameIndex     = frameCounter++;
+    const std::vector<bgfx::ViewId> sceneViews = {kMainView, kBlendView, kVectorView, AdvancedRenderer::kEdlView,
+                                                  SkyRenderer::kCloudView};
+    postProcess.beginFrame(effectsPlan, config.postProcess, customStages, postFrame, sceneViews, kMainView);
+    if (!postProcess.active()) {
+        postProcess.releaseSceneViews(sceneViews);
+    }
+    const glm::vec4 hdrParams = postProcess.hdrParams();
+    bgfx::setUniform(uHdrParams, glm::value_ptr(hdrParams));
+
+    {
+        CascadeFitInput fit;
+        fit.eyeEcef        = camera.getPositionEcef();
+        fit.forward        = camera.getForwardEcef();
+        fit.right          = camera.getRightEcef();
+        fit.up             = camera.getUpEcef();
+        fit.verticalFovRad = camera.getVerticalFovRad();
+        fit.aspect         = static_cast<double>(width) / static_cast<double>(std::max(1u, height));
+        fit.nearPlane      = camera.getNearPlane();
+        fit.farPlane       = camera.getFarPlane();
+        fit.toSun          = glm::dvec3(sunDirEcef);
+        shadows.beginFrame(effectsPlan, config.shadows, fit);
+    }
+    {
+        AtmosphereFrame atmosphere;
+        atmosphere.physical           = effectsPlan.physicalAtmosphere;
+        atmosphere.atmosphere         = config.atmosphere;
+        atmosphere.clouds             = effectsPlan.clouds;
+        atmosphere.cloudShadows       = effectsPlan.cloudShadows;
+        atmosphere.cloudSettings      = config.clouds;
+        atmosphere.cloudWindSeconds   = wallSeconds;
+        atmosphere.nightLights        = effectsPlan.nightLights;
+        atmosphere.nightLightSettings = config.nightLights;
+        skyRenderer.setFrame(atmosphere, camera, sunDirEcef);
+        ocean.beginFrame(config.ocean, effectsPlan.ocean, camera.getPositionEcef(), wallSeconds);
+    }
     {
         AdvancedFrame af;
         af.eyeEcef          = camera.getPositionEcef();
@@ -1380,6 +1487,7 @@ bool GlobeViewer::Impl::renderFrame() {
                                                    static_cast<float>(prim.mapOrigin.y - scene.eyeMap.y), 0.0f, 0.0f);
                     bgfx::setUniform(uMapOffset, glm::value_ptr(pointMapOffset));
                     advanced.bindPointState(prim);
+                    bgfx::setUniform(uHdrParams, glm::value_ptr(hdrParams));
                     bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | BGFX_STATE_WRITE_Z |
                                    bgfxContext.depthTestState() | BGFX_STATE_MSAA | BGFX_STATE_PT_POINTS);
                     bgfx::submit(advanced.pointView(kMainView), advanced.pointProgram());
@@ -1415,6 +1523,11 @@ bool GlobeViewer::Impl::renderFrame() {
                                           static_cast<float>(prim.mapOrigin.y - scene.eyeMap.y), 0.0f,
                                           isModel ? 1.0f : 0.0f);
                 bgfx::setUniform(uMapOffset, glm::value_ptr(mapOffset));
+                bgfx::setUniform(uHdrParams, glm::value_ptr(hdrParams));
+                // Shadows received, atmosphere, clouds, night lights and the ocean.
+                skyRenderer.bindEnvironment(whiteTex, !isModel);
+                shadows.bindReceiver(whiteTex);
+                ocean.bind(prim, resolveTex(prim.waterMaskTexIndex, whiteTex), whiteTex, !isModel);
 
                 bgfx::setState(state);
                 if (alphaBlended) {
@@ -1425,6 +1538,36 @@ bool GlobeViewer::Impl::renderFrame() {
                     bgfx::submit(kBlendView, tileProgram, static_cast<uint32_t>(distance));
                 } else {
                     bgfx::submit(kMainView, tileProgram);
+
+                    // The same geometry again, depth only: into each shadow cascade
+                    // and into the eye-depth buffer of SSAO.
+                    if (prim.topology == PrimitiveTopology::TriangleList && prim.alphaCutoff < 0.0f &&
+                        (shadows.active() || postProcess.depthPassActive()) && wrap == 0.0) {
+                        const auto submitDepth = [&](bgfx::ViewId view, bgfx::ProgramHandle program, uint64_t depthState) {
+                            bgfx::setTransform(transforms, transformCount);
+                            bgfx::setVertexBuffer(0, prim.vbh);
+                            bgfx::setVertexBuffer(1, prim.mapVbh);
+                            if (bgfx::isValid(prim.ibh)) {
+                                bgfx::setIndexBuffer(prim.ibh);
+                            }
+                            sceneUniforms.set(scene);
+                            bgfx::setUniform(uMapOffset, glm::value_ptr(mapOffset));
+                            bgfx::setState(depthState);
+                            bgfx::submit(view, program);
+                        };
+                        if (shadows.active()) {
+                            for (uint32_t cascade = 0; cascade < shadows.cascadeCount(); ++cascade) {
+                                shadows.bindCaster(cascade);
+                                submitDepth(ShadowRenderer::cascadeView(cascade), shadows.casterProgram(),
+                                            shadows.casterState());
+                            }
+                        }
+                        if (postProcess.depthPassActive() && bgfx::isValid(depthProgram)) {
+                            submitDepth(PostProcess::kDepthView, depthProgram,
+                                        BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | BGFX_STATE_WRITE_Z |
+                                            bgfxContext.depthTestState() | (state & BGFX_STATE_CULL_MASK));
+                        }
+                    }
                 }
                 ++drawCalls;
             }
@@ -1501,7 +1644,10 @@ bool GlobeViewer::Impl::renderFrame() {
         drawResources(pModel, true);
     }
 
+    bgfx::setUniform(uHdrParams, glm::value_ptr(hdrParams));
+    skyRenderer.renderClouds(SkyRenderer::kCloudView, camera, width, height);
     advanced.endFrame();
+    postProcess.endFrame();
 
     // HUD overlay via bgfx debug text.
     bgfx::dbgTextClear();
@@ -1520,6 +1666,16 @@ bool GlobeViewer::Impl::renderFrame() {
                             morph.morphTime() * 100.0,
                             projection.type() == MapProjectionType::WebMercator ? "Web Mercator" : "Geographic",
                             config.scene.terrainExaggeration);
+    }
+    if (effectsPlan.any()) {
+        bgfx::dbgTextPrintf(0, 9, 0x0d, "FX: %s%s%s%s%s%s%s%s%s | shed level %d",
+                            effectsPlan.shadows ? "shadows " : "", effectsPlan.physicalAtmosphere ? "atmosphere " : "",
+                            effectsPlan.clouds ? "clouds " : "", effectsPlan.ocean ? "ocean " : "",
+                            effectsPlan.nightLights ? "lights " : "", postProcess.active() ? "HDR " : "",
+                            effectsPlan.ssao && postProcess.active() ? "SSAO " : "",
+                            effectsPlan.bloom && postProcess.active() ? "bloom " : "",
+                            effectsPlan.fxaa && postProcess.active() ? "FXAA" : "",
+                            adaptiveQuality ? adaptiveQuality->effectsLevel() : 0);
     }
     if (lastPick.hit) {
         bgfx::dbgTextPrintf(
@@ -1839,6 +1995,17 @@ void GlobeViewer::Impl::shutdown() {
     adaptiveQuality.reset();
 
     advanced.shutdown();
+    postProcess.shutdown();
+    shadows.shutdown();
+    ocean.shutdown();
+    if (bgfx::isValid(depthProgram)) {
+        bgfx::destroy(depthProgram);
+        depthProgram = BGFX_INVALID_HANDLE;
+    }
+    if (bgfx::isValid(uHdrParams)) {
+        bgfx::destroy(uHdrParams);
+        uHdrParams = BGFX_INVALID_HANDLE;
+    }
     entityRenderer.shutdown();
     pRendererResources->shutdownGpuResources();
     skyRenderer.shutdown();
@@ -2037,6 +2204,54 @@ bool GlobeViewer::setStyleSettings(const TilesetStyleSettings& style) {
 
 bool GlobeViewer::setPointCloudSettings(const PointCloudSettings& points) {
     return change([&](GlobeViewerConfig& c) { c.pointCloud = points; });
+}
+
+bool GlobeViewer::setShadowSettings(const ShadowSettings& shadows) {
+    return change([&](GlobeViewerConfig& c) { c.shadows = shadows; });
+}
+
+bool GlobeViewer::setOceanSettings(const OceanSettings& ocean) {
+    return change([&](GlobeViewerConfig& c) { c.ocean = ocean; });
+}
+
+bool GlobeViewer::setAtmosphereSettings(const AtmosphereSettings& atmosphere) {
+    return change([&](GlobeViewerConfig& c) { c.atmosphere = atmosphere; });
+}
+
+bool GlobeViewer::setCloudSettings(const CloudSettings& clouds) {
+    return change([&](GlobeViewerConfig& c) { c.clouds = clouds; });
+}
+
+bool GlobeViewer::setNightLightsSettings(const NightLightsSettings& lights) {
+    return change([&](GlobeViewerConfig& c) { c.nightLights = lights; });
+}
+
+bool GlobeViewer::setPostProcessSettings(const PostProcessSettings& postProcess) {
+    return change([&](GlobeViewerConfig& c) { c.postProcess = postProcess; });
+}
+
+void GlobeViewer::addPostProcessStage(std::shared_ptr<PostProcessStage> stage) {
+    if (!stage) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(_impl->mutex);
+    _impl->postStages.push_back(std::move(stage));
+}
+
+bool GlobeViewer::removePostProcessStage(const std::shared_ptr<PostProcessStage>& stage) {
+    std::lock_guard<std::mutex> lock(_impl->mutex);
+    auto& stages = _impl->postStages;
+    const auto it = std::find(stages.begin(), stages.end(), stage);
+    if (it == stages.end()) {
+        return false;
+    }
+    stages.erase(it);
+    return true;
+}
+
+void GlobeViewer::clearPostProcessStages() {
+    std::lock_guard<std::mutex> lock(_impl->mutex);
+    _impl->postStages.clear();
 }
 
 bool GlobeViewer::setClippingPlanes(const ClippingPlaneCollection& planes) {

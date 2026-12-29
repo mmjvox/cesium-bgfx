@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cesium_bgfx/Export.h>
+#include <cesium_bgfx/Fabric.h>
 #include <cesium_bgfx/JulianDate.h>
 
 #include <glm/vec2.hpp>
@@ -105,6 +106,9 @@ struct PolylineGraphics {
     float dashLengthPixels = 12.0f; // length of a dash; the gap has the same length
     float glowPower = 1.0f;         // Glow: how far the glow reaches (1 = twice the width)
     bool closed = false;            // connect the last position to the first
+    // A Fabric material (Color, PolylineGlow / Dash / Arrow, ...) that replaces
+    // `color`, `style` and the dashes; `opacity` still applies.
+    std::optional<FabricMaterial> material;
 };
 
 struct PolygonGraphics {
@@ -118,6 +122,9 @@ struct PolygonGraphics {
     Color outlineColor{1.0f, 1.0f, 1.0f, 1.0f};
     float outlineWidthPixels = 1.5f;
     float opacity = 1.0f; // multiplies the alpha of fill and outline
+    // A Fabric material for the fill (Checkerboard, Stripe, Grid, Image, Water,
+    // ...) instead of `fillColor`; `opacity` still applies.
+    std::optional<FabricMaterial> material;
 };
 
 struct BillboardGraphics {

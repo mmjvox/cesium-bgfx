@@ -81,6 +81,7 @@ struct Chunk {
     float biasBase = 0.0f, biasPerMeter = 0.0f;
     std::string imageKey; // sprite image
     bool useFontAtlas = false;
+    FabricPacked fabric;  // Fabric material (layerCount 0 = none)
     // Point-like chunks (sprite / text)
     bool isPoint    = false;
     bool declutter  = false;
@@ -278,6 +279,8 @@ struct EntityRenderer::Impl {
     bgfx::VertexLayout mapLayout;
     SceneUniforms sceneUniforms;
     bgfx::UniformHandle uMapOffset = BGFX_INVALID_HANDLE, uChunkUp = BGFX_INVALID_HANDLE;
+    bgfx::UniformHandle uFabric = BGFX_INVALID_HANDLE, uFabricInfo = BGFX_INVALID_HANDLE;
+    std::function<void()> shadowBinder; // sets the shadow receiver state (uniforms + atlas) for the next draw
     MapProjection projection;
 
     FontAtlas font;
@@ -619,9 +622,27 @@ struct EntityRenderer::Impl {
         const std::vector<glm::dvec3> ecef = pathToEcef(path, g.heightMode, ground);
         const Color color = Color(g.color.r, g.color.g, g.color.b, g.color.a * g.opacity);
         gpu.needsGround |= g.heightMode != HeightMode::Absolute;
-        emitLine(ecef, g.widthPixels, color, g.style == LineStyle::Dashed ? g.dashLengthPixels : 0.0f,
-                 g.style == LineStyle::Glow ? std::max(0.25f, g.glowPower) : 0.0f, g.heightMode != HeightMode::Absolute,
-                 gpu, out);
+        const size_t firstChunk = out.size();
+        const bool fabric       = g.material && !g.material->empty();
+        float glow              = g.style == LineStyle::Glow ? std::max(0.25f, g.glowPower) : 0.0f;
+        FabricPacked packed;
+        if (fabric) {
+            packed = g.material->pack();
+            glow   = 0.0f;
+            for (const FabricLayer& layer : g.material->layers) {
+                if (layer.type == FabricType::PolylineGlow) {
+                    glow = std::max(glow, std::max(0.25f, layer.glowPower * 2.0f));
+                }
+            }
+        }
+        emitLine(ecef, g.widthPixels, fabric ? Color(1.0f, 1.0f, 1.0f, g.opacity) : color,
+                 (!fabric && g.style == LineStyle::Dashed) ? g.dashLengthPixels : 0.0f, glow,
+                 g.heightMode != HeightMode::Absolute, gpu, out);
+        if (fabric) {
+            for (size_t i = firstChunk; i < out.size(); ++i) {
+                out[i].fabric = packed;
+            }
+        }
     }
 
     void buildPolygon(const PolygonGraphics& g, Gpu& gpu, Ground& ground, std::vector<Chunk>& out) {
@@ -668,6 +689,14 @@ struct EntityRenderer::Impl {
                 Chunk chunk;
                 chunk.kind         = Kind::Fill;
                 chunk.tint         = Color(g.fillColor.r, g.fillColor.g, g.fillColor.b, g.fillColor.a * g.opacity).vec();
+                if (g.material && !g.material->empty()) {
+                    chunk.fabric = g.material->pack();
+                    chunk.tint   = glm::vec4(1.0f, 1.0f, 1.0f, g.opacity);
+                    if (!chunk.fabric.image.empty()) {
+                        Image* image = acquireImage(chunk.fabric.image, chunk.imageKey);
+                        (void)image;
+                    }
+                }
                 chunk.biasBase     = draped ? 0.3f : 0.0f;
                 chunk.biasPerMeter = draped ? 1.2e-4f : 0.0f;
                 EntityPickShape shape;
@@ -683,6 +712,15 @@ struct EntityRenderer::Impl {
                     const glm::dvec3 d = p - chunk.center;
                     chunk.vertices.push_back({static_cast<float>(d.x), static_cast<float>(d.y), static_cast<float>(d.z),
                                               0, 0, 0, 0, 0, packWhite()});
+                }
+                if (chunk.fabric.layerCount > 0) {
+                    // Surface coordinates: 0..1 over the polygon's bounding box.
+                    const double spanLon = std::max(maxLon - minLon, 1e-9);
+                    const double spanLat = std::max(maxLat - minLat, 1e-9);
+                    for (size_t i = 0; i < chunk.vertices.size() && i < tri.vertices.size(); ++i) {
+                        chunk.vertices[i].u = static_cast<float>((tri.vertices[i].x - minLon) / spanLon);
+                        chunk.vertices[i].v = static_cast<float>((tri.vertices[i].y - minLat) / spanLat);
+                    }
                 }
                 for (uint32_t i : tri.indices) {
                     chunk.indices.push_back(static_cast<uint16_t>(i));
@@ -1201,6 +1239,10 @@ struct EntityRenderer::Impl {
                 const glm::vec4 mapOffset = mapOffsetUniform(*f.scene, group.mapOrigin, wrap);
                 bgfx::setUniform(uMapOffset, glm::value_ptr(mapOffset));
                 bgfx::setUniform(uChunkUp, glm::value_ptr(chunkUp));
+                {
+                    const glm::vec4 noFabric(0.0f, static_cast<float>(wallSeconds), 0.0f, 0.0f);
+                    bgfx::setUniform(uFabricInfo, glm::value_ptr(noFabric));
+                }
                 bgfx::setTexture(0, uTex, f.white);
                 bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | context->depthTestState(true) |
                                BGFX_STATE_BLEND_ALPHA | BGFX_STATE_MSAA);
@@ -1385,6 +1427,8 @@ bool EntityRenderer::init(const BgfxContext& context, BgfxPrepareRendererResourc
     s.sceneUniforms.create();
     s.uMapOffset = bgfx::createUniform("u_mapOffset", bgfx::UniformType::Vec4);
     s.uChunkUp   = bgfx::createUniform("u_chunkUp", bgfx::UniformType::Vec4);
+    s.uFabric    = bgfx::createUniform("u_fabric", bgfx::UniformType::Vec4, 16);
+    s.uFabricInfo = bgfx::createUniform("u_fabricInfo", bgfx::UniformType::Vec4);
     s.uParams0 = bgfx::createUniform("u_vecParams0", bgfx::UniformType::Vec4);
     s.uParams1 = bgfx::createUniform("u_vecParams1", bgfx::UniformType::Vec4);
     s.uParams2 = bgfx::createUniform("u_vecParams2", bgfx::UniformType::Vec4);
@@ -1466,7 +1510,7 @@ void EntityRenderer::shutdown() {
         s.quadIndexBuffer = BGFX_INVALID_HANDLE;
     }
     s.sceneUniforms.destroy();
-    for (bgfx::UniformHandle* u : {&s.uParams0, &s.uParams1, &s.uParams2, &s.uTint, &s.uColor2, &s.uTex, &s.uMapOffset, &s.uChunkUp}) {
+    for (bgfx::UniformHandle* u : {&s.uParams0, &s.uParams1, &s.uParams2, &s.uTint, &s.uColor2, &s.uTex, &s.uMapOffset, &s.uChunkUp, &s.uFabric, &s.uFabricInfo}) {
         if (bgfx::isValid(*u)) {
             bgfx::destroy(*u);
             *u = BGFX_INVALID_HANDLE;
@@ -1496,6 +1540,10 @@ void EntityRenderer::shutdown() {
     s.shapesDirty = true;
     s.lastGroundVersion = ~0ull;
     s.syncedVersion     = ~0ull; // rebuild everything after a re-init
+}
+
+void EntityRenderer::setShadowBinder(std::function<void()> binder) {
+    _impl->shadowBinder = std::move(binder);
 }
 
 void EntityRenderer::setTime(const JulianDate& simulationTime, double wallSeconds) {
@@ -1816,6 +1864,17 @@ void EntityRenderer::render(bgfx::ViewId view, const GlobeCamera& camera, uint32
                 const glm::vec4 mapOffset = Impl::mapOffsetUniform(scene, chunk->mapOrigin, wrap);
                 bgfx::setUniform(s.uMapOffset, glm::value_ptr(mapOffset));
                 bgfx::setUniform(s.uChunkUp, glm::value_ptr(chunkUp));
+                {
+                    const glm::vec4 info(static_cast<float>(chunk->fabric.layerCount), static_cast<float>(s.wallSeconds),
+                                         0.0f, 0.0f);
+                    bgfx::setUniform(s.uFabricInfo, glm::value_ptr(info));
+                    if (chunk->fabric.layerCount > 0) {
+                        bgfx::setUniform(s.uFabric, glm::value_ptr(chunk->fabric.data[0]), 16);
+                    }
+                }
+                if (chunk->kind == Kind::Fill && s.shadowBinder) {
+                    s.shadowBinder();
+                }
                 bgfx::setTexture(0, s.uTex, texture);
                 bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_WRITE_A | s.context->depthTestState(true) |
                                BGFX_STATE_BLEND_ALPHA | BGFX_STATE_MSAA);
