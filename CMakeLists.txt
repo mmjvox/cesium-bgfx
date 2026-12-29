@@ -116,6 +116,15 @@ function(compile_bgfx_shader_profile PROFILE_NAME PLATFORM PROFILE_VS PROFILE_FS
     compile_bgfx_shader_stage(v ${PROFILE_NAME} ${PLATFORM} ${PROFILE_VS} "vs_screen" "vs_screen")
     compile_bgfx_shader_stage(f ${PROFILE_NAME} ${PLATFORM} ${PROFILE_FS} "fs_edl" "fs_edl")
     compile_bgfx_shader_stage(f ${PROFILE_NAME} ${PLATFORM} ${PROFILE_FS} "fs_divider" "fs_divider")
+    # Atmosphere clouds, shadow cascades, SSAO depth, and the post-processing chain.
+    compile_bgfx_shader_stage(f ${PROFILE_NAME} ${PLATFORM} ${PROFILE_FS} "fs_clouds" "fs_clouds")
+    compile_bgfx_shader_pair(${PROFILE_NAME} ${PLATFORM} ${PROFILE_VS} ${PROFILE_FS} "shadow")
+    compile_bgfx_shader_stage(v ${PROFILE_NAME} ${PLATFORM} ${PROFILE_VS} "vs_depth" "vs_depth")
+    compile_bgfx_shader_stage(v ${PROFILE_NAME} ${PLATFORM} ${PROFILE_VS} "vs_post" "vs_post")
+    foreach(PP_PASS bright down up ssao ssao_blur composite fxaa copy nightvision thermal edges)
+        compile_bgfx_shader_stage(f ${PROFILE_NAME} ${PLATFORM} ${PROFILE_FS} "fs_pp_${PP_PASS}" "fs_pp_${PP_PASS}")
+    endforeach()
+
     set(ALL_SHADER_OUTPUTS ${ALL_SHADER_OUTPUTS} PARENT_SCOPE)
 endfunction()
 
@@ -172,6 +181,12 @@ set(CESIUM_BGFX_SOURCES
     src/Clipping.cpp
     src/ImageryLayers.cpp
     src/AdvancedRenderer.cpp
+    src/ShadowRenderer.cpp
+    src/PostProcess.cpp
+    src/EffectsPlanner.cpp
+    src/ShadowCascades.cpp
+    src/OceanState.cpp
+    src/Fabric.cpp
 )
 
 set(CESIUM_BGFX_PUBLIC_LIBS
@@ -368,6 +383,19 @@ if(CESIUM_BGFX_BUILD_TESTS)
     target_include_directories(advanced-gpu-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(advanced-gpu-test PRIVATE ${CESIUM_BGFX_TEST_TARGET} CesiumGltfReader)
     add_test(NAME advanced_gpu COMMAND advanced-gpu-test ${CMAKE_CURRENT_BINARY_DIR})
+
+    # Phase 7: shadow cascade fitting, the effects plan, adaptive shedding, Fabric, ocean phases (no GPU).
+    add_executable(effects-test tests/effects_test.cpp)
+    target_include_directories(effects-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(effects-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})
+    add_test(NAME effects COMMAND effects-test)
+
+    # Shadow maps, the post-processing chain, sky / clouds and the ocean on the no-op backend:
+    # resize, toggling and shutdown must leave no framebuffer, texture or program behind.
+    add_executable(effects-gpu-test tests/effects_gpu_test.cpp)
+    target_include_directories(effects-gpu-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(effects-gpu-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})
+    add_test(NAME effects_gpu COMMAND effects-gpu-test ${CMAKE_CURRENT_BINARY_DIR})
 
     add_executable(auto-quality-test tests/auto_quality_test.cpp)
     target_link_libraries(auto-quality-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})

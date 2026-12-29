@@ -12,6 +12,7 @@ QualitySettings QualitySettings::fromPreset(QualityPreset preset) noexcept {
             q.overlayMaximumScreenSpaceError = 3.0;
             q.overlayMaximumTextureSize = 2048;
             q.loadingDescendantLimit = 20;
+            q.effects = {false, false, 1, 512, false, false, false, false, false, false, false};
             break;
         case QualityPreset::Medium:
             q.maximumScreenSpaceError = 16.0;
@@ -20,6 +21,7 @@ QualitySettings QualitySettings::fromPreset(QualityPreset preset) noexcept {
             q.overlayMaximumScreenSpaceError = 2.0;
             q.overlayMaximumTextureSize = 2048;
             q.loadingDescendantLimit = 30;
+            q.effects = {true, false, 2, 1024, true, true, true, true, true, true, false};
             break;
         case QualityPreset::High:
             break; // the struct defaults
@@ -35,6 +37,7 @@ QualitySettings QualitySettings::fromPreset(QualityPreset preset) noexcept {
             q.overlayMaximumScreenSpaceError = 0.5;
             q.overlayMaximumTextureSize = 8192;
             q.loadingDescendantLimit = 60;
+            q.effects = {true, true, 4, 2048, true, true, true, true, true, true, true};
             break;
     }
     return q;

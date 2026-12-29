@@ -30,6 +30,24 @@ enum class QualityPreset {
     Auto
 };
 
+// Which visual effects a quality level may draw, and how finely.
+struct EffectsQuality {
+    bool operator==(const EffectsQuality&) const = default;
+
+    bool shadows = true;
+    bool softShadows = true;
+    uint32_t maxShadowCascades = 3;
+    uint32_t maxShadowResolution = 2048; // texels per cascade side
+    bool physicalAtmosphere = true;
+    bool clouds = true;
+    bool ocean = true;
+    // The HDR post-processing chain as a whole, and its parts.
+    bool postProcess = true;
+    bool fxaa = true;
+    bool bloom = true;
+    bool ssao = false;
+};
+
 // Run-time adaptation of detail to the measured frame rate. Only the
 // screen-space error is adapted: it can change every frame at no cost, unlike
 // MSAA, which needs a swap chain reset.
@@ -42,6 +60,10 @@ struct AdaptiveQualitySettings {
     // Upper bound for the screen-space error. The lower bound is the quality
     // section's maximumScreenSpaceError.
     double maxScreenSpaceError = 48.0;
+    // When even the coarsest screen-space error misses the target frame rate,
+    // switch visual effects off step by step (SSAO and soft shadows, then bloom
+    // and shadows, then post-processing) and back on when there is headroom.
+    bool adaptEffects = true;
 };
 
 struct CESIUM_BGFX_API QualitySettings {
@@ -71,6 +93,12 @@ struct CESIUM_BGFX_API QualitySettings {
     bool autoDetect = false;
 
     AdaptiveQualitySettings adaptive{};
+
+    // What the preset allows of the visual effects below (shadows, post-
+    // processing, ...). An effect is drawn only if its own section is enabled
+    // (GlobeViewerConfig::shadows, ::postProcess, ...) AND the preset allows it, so a
+    // Low preset keeps a scene cheap whatever the sections say.
+    EffectsQuality effects{};
 
     static QualitySettings fromPreset(QualityPreset preset) noexcept;
 };
@@ -325,6 +353,137 @@ struct ClippingSettings {
 };
 
 // ---------------------------------------------------------------------------
+// Visual effects: shadows, ocean, atmosphere, clouds, night lights, post-FX
+// ---------------------------------------------------------------------------
+
+// Cascaded shadow maps of the Sun, fitted to the camera frustum in
+// double-precision eye-relative space. Only drawn on the 3D globe, below
+// `maxCameraAltitude`.
+struct ShadowSettings {
+    bool operator==(const ShadowSettings&) const = default;
+
+    bool enabled = false;
+    bool softShadows = true;  // filtered (rotated 3x3 PCF); off: bilinear 2x2 PCF
+    uint32_t cascadeCount = 3; // 1-4
+    uint32_t resolution = 1024; // texels per cascade side (256-4096)
+    // The shadows reach this far from the camera (m); the last cascade ends there.
+    double maxDistance = 15000.0;
+    // 0 = even splits, 1 = logarithmic splits.
+    double splitLambda = 0.75;
+    // Receiver bias in shadow-map texels (scaled by the slope of the surface) and
+    // the offset along the normal, in texels.
+    float bias = 1.5f;
+    float normalBias = 1.0f;
+    // Fraction of a cascade that fades into the next one.
+    float cascadeBlend = 0.1f;
+    // How dark the shadow is (0 = invisible, 1 = ambient light only).
+    float strength = 1.0f;
+    // Casters between the Sun and the visible volume reach this far (m).
+    double casterExtension = 4000.0;
+    // No shadows above this camera altitude (m).
+    double maxCameraAltitude = 150000.0;
+};
+
+// Animated ocean on water. Water comes from the terrain's water mask
+// (Cesium World Terrain: request it with `useWaterMask`), and/or from a
+// procedural coastline: everything below `seaLevel` (m above the ellipsoid).
+struct OceanSettings {
+    bool operator==(const OceanSettings&) const = default;
+
+    bool enabled = false;
+    bool useWaterMask = true;
+    bool proceduralCoastline = false;
+    double seaLevel = 0.0;
+    float waveAmplitude = 1.0f;  // strength of the wave normals
+    float waveSpeed = 1.0f;
+    float foam = 0.6f;           // shoreline and crest foam, 0 = none
+    float reflectionStrength = 1.0f;
+    float specularStrength = 1.0f;
+    std::array<float, 3> shallowColor{0.05f, 0.35f, 0.38f};
+    std::array<float, 3> deepColor{0.01f, 0.07f, 0.17f};
+};
+
+// Rayleigh + Mie single scattering: the sky, the glow of twilight and of the
+// limb seen from orbit, and the haze over distant tiles (aerial perspective).
+struct AtmosphereSettings {
+    bool operator==(const AtmosphereSettings&) const = default;
+
+    bool physical = false; // off: the simple gradient sky and exponential haze
+    float rayleighScale = 1.0f;
+    float mieScale = 1.0f;
+    float mieAnisotropy = 0.76f;
+    float sunRadiance = 22.0f;
+    // Height of the atmosphere shell in meters.
+    double thickness = 60000.0;
+};
+
+// A layer of clouds around the Earth.
+struct CloudSettings {
+    bool operator==(const CloudSettings&) const = default;
+
+    bool enabled = false;
+    float coverage = 0.5f;
+    float opacity = 0.9f;
+    double altitude = 6000.0;  // base of the layer, m
+    double thickness = 1800.0;
+    float scale = 1.0f;        // feature size multiplier
+    double windSpeed = 12.0;   // m/s the pattern drifts (in a fixed Earth-fixed direction)
+    bool castShadows = true;   // soft cloud shadows on the terrain
+    // Optional equirectangular image (PNG/JPEG, white = cloud) instead of the
+    // procedural clouds; it modulates the procedural density when set.
+    std::string texturePath{};
+};
+
+// Lights of cities on the night side.
+struct NightLightsSettings {
+    bool operator==(const NightLightsSettings&) const = default;
+
+    bool enabled = false;
+    float intensity = 1.0f;
+    // Equirectangular image of the lights (PNG/JPEG). Empty: a procedural
+    // scatter of lights over land (needs the water mask or `ocean.seaLevel` to
+    // keep them off the sea).
+    std::string texturePath{};
+};
+
+enum class ToneMapper { None, Reinhard, ACES, Filmic };
+
+struct BloomSettings {
+    bool operator==(const BloomSettings&) const = default;
+
+    bool enabled = true;
+    float threshold = 1.0f;   // HDR luminance where bloom starts
+    float softKnee = 0.5f;
+    float intensity = 0.25f;
+    uint32_t levels = 5;      // blur mip chain length (2-6)
+};
+
+struct SsaoSettings {
+    bool operator==(const SsaoSettings&) const = default;
+
+    bool enabled = false;
+    float radius = 4.0f;      // meters
+    float intensity = 1.0f;
+    float bias = 0.05f;       // meters
+    uint32_t samples = 12;    // 4-32
+    float maxDistance = 20000.0f; // no occlusion beyond this distance (m)
+};
+
+// Rendering into an HDR (RGBA16F) target followed by a chain of full-screen passes:
+// SSAO, bloom, tone mapping + gamma, any custom stages, then FXAA.
+struct PostProcessSettings {
+    bool operator==(const PostProcessSettings&) const = default;
+
+    bool enabled = false;
+    bool fxaa = true;
+    BloomSettings bloom{};
+    SsaoSettings ssao{};
+    ToneMapper toneMapper = ToneMapper::ACES;
+    float exposure = 1.0f;
+    float gamma = 2.2f;
+};
+
+// ---------------------------------------------------------------------------
 // Everything GlobeViewer needs.
 // ---------------------------------------------------------------------------
 struct GlobeViewerConfig {
@@ -344,6 +503,13 @@ struct GlobeViewerConfig {
     TilesetStyleSettings style{};
     PointCloudSettings pointCloud{};
     ClippingSettings clipping{};
+
+    ShadowSettings shadows{};
+    OceanSettings ocean{};
+    AtmosphereSettings atmosphere{};
+    CloudSettings clouds{};
+    NightLightsSettings nightLights{};
+    PostProcessSettings postProcess{};
 
     // Keyboard and mouse: what each input does, and how the camera feels.
     // Defaults follow CesiumJS. Every action can be disabled or remapped, also

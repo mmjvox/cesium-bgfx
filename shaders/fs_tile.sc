@@ -2,6 +2,11 @@ $input v_worldPos, v_normal, v_tangent, v_texcoord0, v_overlayUv, v_overlayUv2, 
 
 #include <bgfx_shader.sh>
 #include "clipping.sh"
+#include "hdr.sh"
+#include "atmosphere.sh"
+#include "clouds.sh"
+#include "shadow.sh"
+#include "ocean.sh"
 
 SAMPLER2D(s_texColor, 0);
 SAMPLER2D(s_texMetallicRoughness, 1);
@@ -12,6 +17,9 @@ SAMPLER2D(s_texOverlay1, 5);
 SAMPLER2D(s_texOcclusion, 6);
 SAMPLER2D(s_texOverlay2, 7);
 SAMPLER2D(s_texOverlay3, 8);
+// (slot 9: shadow atlas, shadow.sh; 12: clouds, clouds.sh)
+SAMPLER2D(s_texNightLights, 10);
+SAMPLER2D(s_texWaterMask, 11);
 
 uniform vec4 u_baseColorFactor;
 uniform vec4 u_pbrFactors;         // x = metallic, y = roughness, z = normalScale, w = normal map mode (0 = none, 1 = vertex tangents, 2 = screen-space derivative frame)
@@ -34,6 +42,10 @@ uniform vec4 u_globeParams;        // x = front face alpha, y = back face alpha,
 uniform vec4 u_globeFade;          // distance fade of the globe's alpha: x near (m), y far (m), z alpha at near, w alpha at far
 uniform vec4 u_undergroundColor;   // rgba seen on the underside of the globe from underground
 uniform vec4 u_undergroundFade;    // distance fade of undergroundColor.a, as u_globeFade
+
+uniform vec4 u_surfaceFx;         // x = globe tile (surface effects apply, > 0.5), y = night lights on, z = night lights intensity, w = procedural night lights (> 0.5)
+uniform vec4 u_waterParams;       // x = water: 0 unknown, 1 all water, 2 all land, 3 mask texture; y = procedural coastline (> 0.5), z = sea level (m), w = ocean on
+uniform vec4 u_eyeEcef;           // xyz = eye position in ECEF (m)
 
 const float PI = 3.14159265359;
 
@@ -139,8 +151,17 @@ vec3 fresnelSchlick(float cosTheta, vec3 F0)
 }
 
 // Distance & altitude-scaled atmospheric horizon haze (aerial perspective)
-vec3 applyHaze(vec3 color, float dist)
+vec3 applyHaze(vec3 color, float dist, vec3 worldPos)
 {
+    if (u_atmoParams.x > 0.5)
+    {
+        // Aerial perspective: in-scattering and extinction along the view ray.
+        vec3 rel = atmoScale(worldPos);
+        float len = length(rel);
+        vec3 transmittance;
+        vec3 inscatter = atmoScatter(u_atmoCam.xyz, rel / max(len, 1e-3), len, normalize(atmoScale(u_atmoSun.xyz)), 6, 2, transmittance);
+        return color * transmittance + inscatter;
+    }
     float altFade = 1.0 - smoothstep(50000.0, 2000000.0, u_overlayFlags.z);
     float fogFactor = (1.0 - exp(-dist * u_overlayFlags.w)) * altFade * 0.75;
     vec3 horizonColor = srgbToLinear(vec3(0.55, 0.72, 0.90));
@@ -261,9 +282,9 @@ void main()
     // KHR_materials_unlit (e.g. photogrammetry): lighting is already baked into
     // the texture, so only apply the aerial haze.
     if (u_materialFlags.y > 0.5) {
-        vec3 unlitColor = linearToSrgb(applyHaze(baseColor.rgb, length(v_worldPos)));
-        unlitColor = mix(unlitColor, u_clipEdgeColor.rgb, clipEdge * u_clipEdgeColor.a);
-        gl_FragColor = vec4(underground > 0.5 ? u_undergroundColor.rgb : unlitColor, alpha);
+        vec3 unlitColor = uiColor(linearToSrgb(applyHaze(baseColor.rgb, length(v_worldPos), v_worldPos)));
+        unlitColor = mix(unlitColor, uiColor(u_clipEdgeColor.rgb), clipEdge * u_clipEdgeColor.a);
+        gl_FragColor = vec4(underground > 0.5 ? uiColor(u_undergroundColor.rgb) : unlitColor, alpha);
         return;
     }
 
@@ -305,6 +326,34 @@ void main()
     vec3 V = normalize(-v_worldPos);
     vec3 L = normalize(u_sunDirIntensity.xyz);
     vec3 H = normalize(V + L);
+    vec3 Ng = normalize(v_normal);
+    vec3 upDir = normalize(u_cameraUp.xyz);
+    bool globeTile = u_surfaceFx.x > 0.5;
+
+    // Where the Sun is and what the atmosphere does to its light (sunsets, night).
+    bool physicalAtmosphere = u_atmoParams.x > 0.5;
+    vec3 sunScaled = normalize(atmoScale(u_atmoSun.xyz));
+    vec3 pointScaled = u_atmoCam.xyz + atmoScale(v_worldPos);
+    vec3 sunTint = vec3_splat(1.0);
+    float dayAmbient = 1.0;
+    if (physicalAtmosphere)
+    {
+        sunTint = atmoSunTransmittance(pointScaled, sunScaled);
+        float sunElevation = dot(normalize(pointScaled), sunScaled);
+        dayAmbient = mix(0.04, 1.0, smoothstep(-0.18, 0.12, sunElevation));
+    }
+
+    // Direct light visibility: cascaded shadow maps and cloud shadows.
+    float NdotLg = dot(Ng, L);
+    float directLit = 1.0;
+    if (NdotLg > 0.0)
+    {
+        directLit = shadowFactor(v_worldPos, Ng, NdotLg, gl_FragCoord.xy);
+    }
+    if (globeTile && u_cloudA.x > 0.5)
+    {
+        directLit *= cloudShadow(pointScaled, sunScaled);
+    }
 
     vec3 F0 = mix(vec3_splat(0.04), baseColor.rgb, metallic);
     float NDF = distributionGGX(N, H, roughness);
@@ -318,11 +367,10 @@ void main()
     float NdotV = max(dot(N, V), 0.0);
     vec3 specular = (NDF * G * F) / max(4.0 * NdotV * NdotL, 0.001);
 
-    vec3 radiance = u_sunColorAmbient.rgb * u_sunDirIntensity.w;
+    vec3 radiance = u_sunColorAmbient.rgb * u_sunDirIntensity.w * sunTint * directLit;
     vec3 Lo = (kD * baseColor.rgb / PI + specular) * radiance * NdotL;
 
     // Hemispheric ambient / IBL approximation so shadowed sides remain readable
-    vec3 upDir = normalize(u_cameraUp.xyz);
     float hemi = 0.5 + 0.5 * dot(N, upDir);
     vec3 skyAmb    = vec3(0.32, 0.44, 0.62);
     vec3 groundAmb = vec3(0.14, 0.13, 0.12);
@@ -330,20 +378,118 @@ void main()
     if (u_uvSets2.z > 0.5) {
         occlusion = 1.0 + u_uvSets2.y * (texture2D(s_texOcclusion, uvOcc).r - 1.0);
     }
-    vec3 ambient   = mix(groundAmb, skyAmb, hemi) * baseColor.rgb * u_sunColorAmbient.w * (1.0 - 0.5 * metallic) * occlusion;
+    vec3 ambient   = mix(groundAmb, skyAmb, hemi) * baseColor.rgb * u_sunColorAmbient.w * (1.0 - 0.5 * metallic) * occlusion * dayAmbient;
 
     // Emissive
     vec3 emissive = srgbToLinear(texture2D(s_texEmissive, uvEmis).rgb) * u_emissiveFactor.rgb;
 
     vec3 color = ambient + Lo + emissive;
 
-    color = applyHaze(color, length(v_worldPos));
+    // Ocean: the terrain's water mask (and/or everything below the sea level)
+    // becomes an animated water surface.
+    if (globeTile && u_waterParams.w > 0.5)
+    {
+        float water = 0.0;
+        if (u_waterParams.x > 2.5)
+        {
+            water = texture2DLod(s_texWaterMask, vec2(v_texcoord0.x, 1.0 - v_texcoord0.y), 0.0).r;
+        }
+        else if (u_waterParams.x > 0.5 && u_waterParams.x < 1.5)
+        {
+            water = 1.0;
+        }
+        float heightM = 0.0;
+        if (u_waterParams.y > 0.5)
+        {
+            // Height above the ellipsoid: the camera's, the offset along the local
+            // up and the curvature of the planet between the two.
+            float along = dot(v_worldPos, upDir);
+            float curvature = (dot(v_worldPos, v_worldPos) - along * along) / (2.0 * u_atmoCam.w);
+            heightM = u_overlayFlags.z + along - curvature;
+            water = max(water, 1.0 - smoothstep(u_waterParams.z - 0.6, u_waterParams.z + 1.2, heightM));
+        }
+        if (water > 0.004)
+        {
+            float dist = length(v_worldPos);
+            float fade = 1.0 - smoothstep(250.0, 3500.0, dist);
+            vec3 Nw = oceanWaveNormal(v_worldPos, Ng, fade);
+            Nw = normalize(mix(Nw, Ng, smoothstep(12000.0, 60000.0, dist)));
+            float nv = max(dot(Nw, V), 0.001);
+            float fresnel = 0.02 + 0.98 * pow(1.0 - nv, 5.0);
+            vec3 R = reflect(-V, Nw);
+            vec3 sunColor = u_sunColorAmbient.rgb * sunTint;
+            vec3 reflection = oceanSkyColor(R, upDir, L, sunColor) * u_oceanParams.z * dayAmbient;
 
-    // Tone mapping & gamma correction
-    color = linearToSrgb(acesToneMap(color));
-    color = mix(color, u_clipEdgeColor.rgb, clipEdge * u_clipEdgeColor.a);
-    if (underground > 0.5) {
-        color = u_undergroundColor.rgb;
+            float shallowT = 1.0 - smoothstep(0.55, 1.0, water);
+            if (u_waterParams.y > 0.5)
+            {
+                shallowT = max(shallowT, 1.0 - smoothstep(0.0, 14.0, max(u_waterParams.z - heightM, 0.0)));
+            }
+            vec3 body = mix(u_oceanDeep.rgb, u_oceanShallow.rgb, shallowT);
+            float sunUp = max(dot(Ng, L), 0.0);
+            vec3 bodyLit = body * (u_sunColorAmbient.w * 0.55 * dayAmbient + u_sunColorAmbient.rgb * u_sunDirIntensity.w * sunTint * directLit * sunUp * 0.30);
+
+            // Sun glint (GGX on the wave normal).
+            float rough = mix(0.05, 0.16, smoothstep(2000.0, 30000.0, dist));
+            float nl = max(dot(Nw, L), 0.0);
+            vec3 Hw = normalize(V + L);
+            vec3 Fw = fresnelSchlick(max(dot(Hw, V), 0.0), vec3_splat(0.02));
+            vec3 glint = min(distributionGGX(Nw, Hw, rough) * geometrySmith(Nw, V, L, rough) * Fw / max(4.0 * nv * max(nl, 0.02), 0.001), vec3_splat(60.0));
+            glint *= u_sunColorAmbient.rgb * u_sunDirIntensity.w * sunTint * directLit * nl * u_oceanParams.w;
+
+            // Foam on the shore (the soft edge of the mask) and on steep wave crests.
+            vec3 foamP = v_worldPos * 0.55 + u_oceanFoam.xyz;
+            float foamNoise = oceanNoise3(foamP) * 0.6 + oceanNoise3(foamP * 3.0 + vec3_splat(u_oceanFoam.w * 0.3)) * 0.4;
+            float shore = smoothstep(0.30, 0.55, water) * (1.0 - smoothstep(0.62, 0.97, water));
+            float crest = smoothstep(0.015, 0.05, 1.0 - dot(Nw, Ng)) * fade;
+            float foam = clamp((shore * 1.1 + crest * 0.6) * smoothstep(0.35, 0.7, foamNoise) * u_oceanParams.y, 0.0, 1.0);
+            vec3 foamColor = vec3_splat(0.9) * (u_sunColorAmbient.w * 0.5 * dayAmbient + u_sunColorAmbient.rgb * u_sunDirIntensity.w * sunTint * directLit * sunUp * 0.30);
+
+            vec3 oceanColor = mix(bodyLit, reflection, fresnel * u_oceanParams.z) + glint;
+            oceanColor = mix(oceanColor, foamColor, foam);
+            color = mix(color, oceanColor, clamp(smoothstep(0.0, 0.5, water) * 1.0, 0.0, 1.0));
+        }
+        else
+        {
+            water = 0.0;
+        }
     }
-    gl_FragColor = vec4(color, alpha);
+
+    color = applyHaze(color, length(v_worldPos), v_worldPos);
+
+    // City lights on the night side (not hazed: they are on the ground).
+    if (globeTile && u_surfaceFx.y > 0.5)
+    {
+        vec3 pe = u_eyeEcef.xyz + v_worldPos;
+        float night = 1.0 - smoothstep(-0.14, 0.05, dot(normalize(pe), normalize(u_atmoSun.xyz)));
+        if (night > 0.002)
+        {
+            vec3 lights = vec3_splat(0.0);
+            if (u_surfaceFx.w > 0.5)
+            {
+                float region = smoothstep(0.52, 0.72, cloudFbm(pe * 1.8e-6 + vec3(3.1, 1.7, 9.2)));
+                vec3 cell = pe / 3200.0;
+                vec3 inCell = fract(cell) - 0.5;
+                float h = cloudHash(floor(cell));
+                float on = step(1.0 - region * 0.45, h) * (1.0 - smoothstep(0.0, 0.42, length(inCell)));
+                lights = vec3(1.0, 0.72, 0.36) * on * (0.6 + 0.8 * cloudHash(floor(cell) + 7.0));
+            }
+            else
+            {
+                float lon = atan2(pe.y, pe.x);
+                float lat = atan2(pe.z, length(pe.xy) * 0.99330562);
+                vec2 uv = vec2(lon / (2.0 * PI) + 0.5, 0.5 - lat / PI);
+                lights = texture2DLod(s_texNightLights, uv, 0.0).rgb;
+            }
+            color += lights * night * u_surfaceFx.z;
+        }
+    }
+
+    // Tone mapping & gamma correction (or linear HDR for the post-processing chain).
+    vec3 outColor = sceneOutput(color);
+    outColor = mix(outColor, uiColor(u_clipEdgeColor.rgb), clipEdge * u_clipEdgeColor.a);
+    if (underground > 0.5) {
+        outColor = uiColor(u_undergroundColor.rgb);
+    }
+    gl_FragColor = vec4(outColor, alpha);
 }

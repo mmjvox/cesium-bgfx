@@ -4,6 +4,7 @@ $input v_worldPos, v_normal, v_color0, v_styleColor, v_pointExtra
 // POINTS_EDL also writes the eye depth for the eye-dome lighting pass.
 #include <bgfx_shader.sh>
 #include "clipping.sh"
+#include "hdr.sh"
 
 uniform vec4 u_sunDirIntensity;   // xyz = sun direction (ECEF), w = intensity
 uniform vec4 u_sunColorAmbient;   // xyz = sun colour, w = ambient strength
@@ -62,7 +63,11 @@ void main()
     vec3 outColor = linearToSrgb(color);
     outColor = mix(outColor, u_clipEdgeColor.rgb, clipEdge * u_clipEdgeColor.a);
 
-    gl_FragData[0] = vec4(outColor, 1.0);
+#ifdef POINTS_EDL
+    gl_FragData[0] = vec4(outColor, 1.0); // display colour: the eye-dome pass converts it
+#else
+    gl_FragData[0] = vec4(uiColor(outColor), 1.0);
+#endif
 #ifdef POINTS_EDL
     gl_FragData[1] = vec4(v_pointExtra.x, 0.0, 0.0, 1.0);
 #endif

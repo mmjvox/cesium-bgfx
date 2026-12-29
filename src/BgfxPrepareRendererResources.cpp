@@ -68,6 +68,9 @@ struct PreparedPrimitiveData {
     float alphaCutoff = -1.0f;
     bool alphaBlend = false;
     bool unlit = false;
+    // Terrain water mask (quantized-mesh extension): 0 unknown, 1 all water, 2 all land, 3 mask texture.
+    uint8_t waterMode = 0;
+    int32_t waterMaskTexIndex = -1;
     int64_t featureCount = 0;
     float pointSpacing = 0.05f;
     bool hasNormals = false;
@@ -1128,6 +1131,27 @@ BgfxPrepareRendererResources::prepareInLoadThread(
                 }
             }
             primData.topology = topology;
+            // The terrain's water mask, as cesium-native stores it in the primitive's extras.
+            {
+                const auto& extras = primitive.extras;
+                const auto flag = [&](const char* key) {
+                    const auto it = extras.find(key);
+                    return it != extras.end() && it->second.isBool() && it->second.getBool();
+                };
+                if (flag("OnlyWater")) {
+                    primData.waterMode = 1;
+                } else if (flag("OnlyLand")) {
+                    primData.waterMode = 2;
+                } else if (const auto it = extras.find("WaterMaskTex"); it != extras.end()) {
+                    const int64_t index = it->second.getSafeNumberOrDefault<int64_t>(-1);
+                    if (index >= 0) {
+                        primData.waterMaskTexIndex = getOrPrepareTexture(static_cast<int32_t>(index));
+                        if (primData.waterMaskTexIndex >= 0) {
+                            primData.waterMode = 3;
+                        }
+                    }
+                }
+            }
             if (!isTriangles) {
                 // Lines and points have no surface to pick, shade or cull.
                 primData.picking.positions.clear();
@@ -1333,6 +1357,8 @@ void* BgfxPrepareRendererResources::prepareInMainThread(
         gpuPrim.alphaCutoff = primData.alphaCutoff;
         gpuPrim.alphaBlend = primData.alphaBlend;
         gpuPrim.unlit = primData.unlit;
+        gpuPrim.waterMode = primData.waterMode;
+        gpuPrim.waterMaskTexIndex = primData.waterMaskTexIndex;
         gpuPrim.featureCount = primData.featureCount;
         gpuPrim.pointSpacing = primData.pointSpacing;
         gpuPrim.hasNormals = primData.hasNormals;

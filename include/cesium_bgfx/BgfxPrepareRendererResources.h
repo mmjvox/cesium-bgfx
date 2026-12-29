@@ -154,6 +154,10 @@ struct BgfxPrimitiveRenderResource {
     float alphaCutoff = -1.0f; // >= 0 only for alphaMode MASK
     bool alphaBlend = false;   // alphaMode BLEND
     bool unlit = false;        // KHR_materials_unlit
+    // Terrain water mask: 0 unknown, 1 all water, 2 all land, 3 mask texture
+    // (waterMaskTexIndex into BgfxTileRenderResources::textures; 255 = water).
+    uint8_t waterMode = 0;
+    int32_t waterMaskTexIndex = -1;
 
     // Rows of the primitive's property table (feature cells = count + 1); 0 if none.
     int64_t featureCount = 0;

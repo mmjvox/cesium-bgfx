@@ -1,5 +1,5 @@
 $input a_position, a_normal, a_texcoord0, a_color0, a_texcoord5, a_texcoord6
-$output v_color0, v_texcoord0, v_vecExtra
+$output v_color0, v_texcoord0, v_vecExtra, v_worldPos
 
 // Vector layer vertex shader: polygon fills, screen-space-width lines,
 // billboards and SDF text, all relative to the eye (RTE).
@@ -113,6 +113,15 @@ void main()
         }
         px += a_normal.xy * u_vecParams1.x;
         outPos = vec4(px / halfView * c.w, c.z, c.w);
+    }
+
+    v_worldPos = vec3_splat(0.0);
+    if (kind < 0.5)
+    {
+        // Where the fill is on the globe, for receiving shadows.
+        float h = a_texcoord5.z + u_mapOffset.z;
+        v_worldPos = mul(u_model[0], vec4(a_position, 1.0)).xyz +
+                     u_chunkUp.xyz * ((u_sceneParams0.z - 1.0) * (h - u_sceneParams0.w));
     }
 
     gl_Position  = outPos;
