@@ -436,7 +436,7 @@ bool PostProcess::beginFrame(const EffectsPlan& plan, const PostProcessSettings&
 }
 
 void PostProcess::releaseSceneViews(const std::vector<bgfx::ViewId>& sceneViews) {
-    bgfx::FrameBufferHandle none = BGFX_INVALID_HANDLE;
+    bgfx::FrameBufferHandle none = outputFrameBuffer();
     for (const bgfx::ViewId view : sceneViews) {
         bgfx::setViewFrameBuffer(view, none);
     }
@@ -526,13 +526,13 @@ void PostProcess::endFrame() {
         bgfx::setTexture(0, _sColor, texture(_hdr), kLinearSampler);
         bgfx::setTexture(1, _sAux, haveAo ? texture(_ao[1]) : _white, kLinearSampler);
         bgfx::setTexture(2, _sAux2, haveBloom ? texture(_bloomDown[0]) : _white, kLinearSampler);
-        bgfx::FrameBufferHandle none = BGFX_INVALID_HANDLE;
+        bgfx::FrameBufferHandle none = outputFrameBuffer();
         const bgfx::FrameBufferHandle target = needLdr ? _ldr[0].fb : none;
         pass(_composite, target, w, h, kWriteRgb);
     }
 
     // --- Custom stages: ping-pong between the two tone-mapped images ----------
-    bgfx::FrameBufferHandle noFb = BGFX_INVALID_HANDLE;
+    bgfx::FrameBufferHandle noFb = outputFrameBuffer();
     const glm::vec4 texel(invFull.x, invFull.y, invFull.x, invFull.y);
     const glm::vec4 time(static_cast<float>(_frame.seconds), static_cast<float>(w), static_cast<float>(h),
                          static_cast<float>(_frame.frameIndex));

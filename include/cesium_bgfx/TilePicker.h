@@ -75,10 +75,13 @@ public:
     // Distance (metres) along a ray to the nearest triangle of the rendered
     // tiles, or nothing if it hits none. Cheap enough to call a few times per
     // second: tiles the ray misses are skipped by their bounding volumes.
+    // Single-sided triangles are only hit from their front, unless `twoSided`
+    // (what visibility tests from below the surface need).
     static std::optional<double> castRay(
         const glm::dvec3& originEcef,
         const glm::dvec3& directionEcef,
-        const std::vector<Cesium3DTilesSelection::Tile::ConstPointer>& renderedTiles);
+        const std::vector<Cesium3DTilesSelection::Tile::ConstPointer>& renderedTiles,
+        bool twoSided = false);
 };
 
 } // namespace cesium_bgfx

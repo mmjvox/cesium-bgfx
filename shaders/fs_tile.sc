@@ -7,6 +7,7 @@ $input v_worldPos, v_normal, v_tangent, v_texcoord0, v_overlayUv, v_overlayUv2, 
 #include "clouds.sh"
 #include "shadow.sh"
 #include "ocean.sh"
+#include "analysis.sh"
 
 SAMPLER2D(s_texColor, 0);
 SAMPLER2D(s_texMetallicRoughness, 1);
@@ -282,7 +283,8 @@ void main()
     // KHR_materials_unlit (e.g. photogrammetry): lighting is already baked into
     // the texture, so only apply the aerial haze.
     if (u_materialFlags.y > 0.5) {
-        vec3 unlitColor = uiColor(linearToSrgb(applyHaze(baseColor.rgb, length(v_worldPos), v_worldPos)));
+        vec3 unlitLinear = applyAnalysis(applyHaze(baseColor.rgb, length(v_worldPos), v_worldPos), v_worldPos, dPosDx, dPosDy);
+        vec3 unlitColor = uiColor(linearToSrgb(unlitLinear));
         unlitColor = mix(unlitColor, uiColor(u_clipEdgeColor.rgb), clipEdge * u_clipEdgeColor.a);
         gl_FragColor = vec4(underground > 0.5 ? uiColor(u_undergroundColor.rgb) : unlitColor, alpha);
         return;
@@ -456,6 +458,7 @@ void main()
     }
 
     color = applyHaze(color, length(v_worldPos), v_worldPos);
+    color = applyAnalysis(color, v_worldPos, dPosDx, dPosDy);
 
     // City lights on the night side (not hazed: they are on the ground).
     if (globeTile && u_surfaceFx.y > 0.5)

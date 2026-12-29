@@ -29,6 +29,8 @@ struct LonLatHeight {
     double lonDeg = 0.0;
     double latDeg = 0.0;
     double heightMeters = 0.0;
+
+    constexpr bool operator==(const LonLatHeight&) const = default;
 };
 
 // How the height of a position is interpreted.

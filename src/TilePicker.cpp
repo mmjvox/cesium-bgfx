@@ -96,7 +96,8 @@ bool mayHitTile(const CesiumGeometry::Ray& ray, const Cesium3DTilesSelection::Ti
 // Nearest triangle hit among the tiles, in double precision.
 TileHit raycastTiles(
     const CesiumGeometry::Ray& worldRay,
-    const std::vector<Cesium3DTilesSelection::Tile::ConstPointer>& renderedTiles) {
+    const std::vector<Cesium3DTilesSelection::Tile::ConstPointer>& renderedTiles,
+    bool cullBackFaces = true) {
     TileHit best;
     const glm::dvec3 rayOrigin = worldRay.getOrigin();
     const glm::dvec3 rayDir = worldRay.getDirection();
@@ -154,7 +155,7 @@ TileHit raycastTiles(
 
                 const std::optional<glm::dvec3> localHit =
                     CesiumGeometry::IntersectionTests::rayTriangle(
-                        localRay, v0, v1, v2, !prim.doubleSided);
+                        localRay, v0, v1, v2, cullBackFaces && !prim.doubleSided);
                 if (!localHit) {
                     continue;
                 }
@@ -223,12 +224,13 @@ int64_t TilePicker::featureIdAt(
 std::optional<double> TilePicker::castRay(
     const glm::dvec3& originEcef,
     const glm::dvec3& directionEcef,
-    const std::vector<Cesium3DTilesSelection::Tile::ConstPointer>& renderedTiles) {
+    const std::vector<Cesium3DTilesSelection::Tile::ConstPointer>& renderedTiles,
+    bool twoSided) {
     if (glm::dot(directionEcef, directionEcef) < 1e-12) {
         return std::nullopt;
     }
     const TileHit hit = raycastTiles(
-        CesiumGeometry::Ray(originEcef, glm::normalize(directionEcef)), renderedTiles);
+        CesiumGeometry::Ray(originEcef, glm::normalize(directionEcef)), renderedTiles, !twoSided);
     if (!hit.hit) {
         return std::nullopt;
     }

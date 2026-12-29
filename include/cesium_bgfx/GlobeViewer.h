@@ -1,9 +1,11 @@
 #pragma once
 
+#include <cesium_bgfx/BgfxContext.h>
 #include <cesium_bgfx/Clock.h>
 #include <cesium_bgfx/EntityManager.h>
 #include <cesium_bgfx/GlobeViewerConfig.h>
 #include <cesium_bgfx/PostProcessStage.h>
+#include <cesium_bgfx/SpatialAnalysis.h>
 #include <cesium_bgfx/TilePicker.h>
 #include <cesium_bgfx/Export.h>
 #include <cesium_bgfx/GlobeCamera.h>
@@ -58,6 +60,12 @@ public:
     void requestQuit() noexcept;
 
     bool isInitialized() const noexcept;
+    /// True when depth is reversed (float depth buffer, near -> 1): see BgfxContext::isReversedZ().
+    bool usesReversedDepth() const noexcept;
+    /// True when rendering into an offscreen back buffer (OffscreenWindow).
+    bool isHeadless() const noexcept;
+    /// Capabilities and conventions of the active renderer (valid once initialized).
+    BackendReport backendReport() const;
 
     // --- Settings ---------------------------------------------------------
     // Thread safety
@@ -163,6 +171,28 @@ public:
     void addPostProcessStage(std::shared_ptr<PostProcessStage> stage);
     bool removePostProcessStage(const std::shared_ptr<PostProcessStage>& stage);
     void clearPostProcessStages();
+
+    // --- Spatial analysis -------------------------------------------------------
+    /// Terrain shading modes (elevation / slope / aspect ramps and contour lines)
+    /// applied to every surface drawn, and a viewshed: the visible and occluded
+    /// parts of the surface around an observer (a depth cube rendered from the
+    /// observer; 3D scene mode only). Any thread, like the setters above.
+    bool setTerrainAnalysis(const TerrainAnalysisSettings& terrain);
+    bool setViewshed(const ViewshedSettings& viewshed);
+    /// Measurements and line of sight against the tiles drawn last frame. Render
+    /// thread only (between frames).
+    SpatialAnalysis& analysis() noexcept;
+    /// Tests whether `target` is visible from `observer` and shows the result as
+    /// entities `<id>/visible` (green) and `<id>/occluded` (red, beyond the
+    /// obstruction); a previous result with the same id is replaced. Render thread.
+    LineOfSightResult addLineOfSight(
+        const LonLatHeight& observer,
+        const LonLatHeight& target,
+        const std::string& id = "los",
+        const LineOfSightStyle& style = {});
+    /// Writes the next rendered frame to a PNG (render thread). The file exists
+    /// once the frame after next has been rendered.
+    void captureFrame(const std::string& pngPath);
 
     bool setClippingPlanes(const ClippingPlaneCollection& planes);
     bool setClippingPolygons(const ClippingPolygonCollection& polygons);

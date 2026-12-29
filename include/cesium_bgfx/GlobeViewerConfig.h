@@ -6,6 +6,7 @@
 #include <cesium_bgfx/ImageryLayers.h>
 #include <cesium_bgfx/Export.h>
 #include <cesium_bgfx/MapProjection.h>
+#include <cesium_bgfx/SpatialAnalysis.h>
 
 #include <bgfx/bgfx.h>
 
@@ -510,6 +511,10 @@ struct GlobeViewerConfig {
     CloudSettings clouds{};
     NightLightsSettings nightLights{};
     PostProcessSettings postProcess{};
+
+    // Terrain shading modes / contours and the viewshed (see SpatialAnalysis.h).
+    TerrainAnalysisSettings terrainAnalysis{};
+    ViewshedSettings viewshed{};
 
     // Keyboard and mouse: what each input does, and how the camera feels.
     // Defaults follow CesiumJS. Every action can be disabled or remapped, also

@@ -51,6 +51,7 @@ struct ScreenshotCallback final : public bgfx::CallbackI {
 };
 
 ScreenshotCallback gScreenshotCallback;
+bgfx::FrameBufferHandle gOutput = BGFX_INVALID_HANDLE;
 
 uint32_t msaaSwapChainFlag(uint32_t samples) {
     if (samples >= 16) return BGFX_SWAP_CHAIN_MSAA_X16;
@@ -107,6 +108,8 @@ bool supportsFloatDepth() {
 
 } // namespace
 
+bgfx::FrameBufferHandle outputFrameBuffer() noexcept { return gOutput; }
+
 BgfxContext::BgfxContext() : _shaderDirectory(CESIUM_BGFX_DEFAULT_SHADER_DIR) {}
 
 BgfxContext::~BgfxContext() {
@@ -137,30 +140,39 @@ bool BgfxContext::init(const GlobeViewerConfig& config, Window& window) {
     bgfx::renderFrame();
 
     bgfx::Init init{};
+    const NativeWindowHandle handle = window.nativeHandle();
+    // No native window: render headless into an offscreen back buffer. bgfx
+    // supports that on Vulkan (and trivially on Noop).
+    _headless = handle.window == nullptr;
     init.type = config.hardware.rendererType;
+    if (_headless) {
+        if (init.type == bgfx::RendererType::Count) {
+            init.type = bgfx::RendererType::Vulkan;
+        }
+        if (init.type != bgfx::RendererType::Vulkan && init.type != bgfx::RendererType::Noop) {
+            std::fprintf(stderr, "Headless rendering needs the Vulkan renderer (the window has no native handle).\n");
+            _window = nullptr;
+            return false;
+        }
+    }
     init.vendorId = config.hardware.gpuVendorId != 0 ? config.hardware.gpuVendorId : BGFX_PCI_ID_NONE;
     init.deviceId = config.hardware.gpuDeviceId;
     init.reset = _resetFlags;
     init.callback = &gScreenshotCallback;
 
     _swapChain = bgfx::SwapChain{};
-    _swapChain.width = _width;
-    _swapChain.height = _height;
+    _swapChain.width = _headless ? 0 : _width;
+    _swapChain.height = _headless ? 0 : _height;
     // A default-constructed SwapChain has no depth buffer, which silently turns
     // every depth test off. Ask for one explicitly. D24S8 works everywhere; it is
     // upgraded to D32F below, once the device capabilities are known.
     _swapChain.formatDepthStencil = bgfx::TextureFormat::D24S8;
     // Start at 4x, which every supported backend handles; raised after init
     // once the device capabilities are known.
-    _msaaSamples = msaaSamples >= 4 ? 4 : msaaSamples;
-    _swapChain.flags = msaaSwapChainFlag(_msaaSamples);
+    // (A headless device has no swap chain: the offscreen target is not multisampled.)
+    _msaaSamples = _headless ? 1 : (msaaSamples >= 4 ? 4 : msaaSamples);
+    _swapChain.flags = _headless ? 0 : msaaSwapChainFlag(_msaaSamples);
 
-    const NativeWindowHandle handle = window.nativeHandle();
-    if (!handle.window) {
-        std::fprintf(stderr, "The window has no native handle.\n");
-        _window = nullptr;
-        return false;
-    }
     init.platformData.type = handle.kind == NativeWindowHandle::Kind::Wayland
                                  ? bgfx::NativeWindowHandleType::Wayland
                                  : bgfx::NativeWindowHandleType::Default;
@@ -177,27 +189,43 @@ bool BgfxContext::init(const GlobeViewerConfig& config, Window& window) {
     _bgfxInitialized = true;
 
     // Reversed-Z with a float depth buffer, unless that would cost MSAA samples.
-    uint32_t bestMsaa = pickMsaaSamples(msaaSamples, bgfx::TextureFormat::D24S8);
     _reversedZ = false;
-    if (supportsFloatDepth() && pickMsaaSamples(msaaSamples, bgfx::TextureFormat::D32F) >= bestMsaa) {
-        _swapChain.formatDepthStencil = bgfx::TextureFormat::D32F;
-        bestMsaa = pickMsaaSamples(msaaSamples, bgfx::TextureFormat::D32F);
-        _reversedZ = true;
-    }
-    if (bestMsaa != _msaaSamples || _reversedZ) {
-        _msaaSamples = bestMsaa;
-        _swapChain.flags = msaaSwapChainFlag(_msaaSamples);
-        bgfx::reset(_resetFlags, &_swapChain);
+    if (_headless) {
+        _swapChain.formatDepthStencil = supportsFloatDepth() ? bgfx::TextureFormat::D32F : bgfx::TextureFormat::D24S8;
+        _reversedZ = _swapChain.formatDepthStencil == bgfx::TextureFormat::D32F;
+        if (!createOutputTarget()) {
+            std::fprintf(stderr, "Failed to create the offscreen render target.\n");
+            bgfx::shutdown();
+            _bgfxInitialized = false;
+            _window = nullptr;
+            return false;
+        }
+    } else {
+        uint32_t bestMsaa = pickMsaaSamples(msaaSamples, bgfx::TextureFormat::D24S8);
+        if (supportsFloatDepth() && pickMsaaSamples(msaaSamples, bgfx::TextureFormat::D32F) >= bestMsaa) {
+            _swapChain.formatDepthStencil = bgfx::TextureFormat::D32F;
+            bestMsaa = pickMsaaSamples(msaaSamples, bgfx::TextureFormat::D32F);
+            _reversedZ = true;
+        }
+        if (bestMsaa != _msaaSamples || _reversedZ) {
+            _msaaSamples = bestMsaa;
+            _swapChain.flags = msaaSwapChainFlag(_msaaSamples);
+            bgfx::reset(_resetFlags, &_swapChain);
+        }
     }
 
     bgfx::setDebug(BGFX_DEBUG_TEXT);
     applyViewClear();
     bgfx::setViewRect(0, 0, 0, static_cast<uint16_t>(_width), static_cast<uint16_t>(_height));
     bgfx::setViewMode(0, bgfx::ViewMode::Sequential);
+    if (_headless) {
+        bgfx::setViewFrameBuffer(0, _output);
+    }
 
     std::printf(
-        "Initialized bgfx renderer: %s (%ux%u, %ux MSAA, max anisotropy, %s depth)\n",
+        "Initialized bgfx renderer: %s%s (%ux%u, %ux MSAA, max anisotropy, %s depth)\n",
         bgfx::getRendererName(bgfx::getRendererType()),
+        _headless ? " [headless, offscreen target]" : "",
         _width,
         _height,
         _msaaSamples,
@@ -217,6 +245,7 @@ void BgfxContext::applyViewClear() {
 
 void BgfxContext::shutdown() {
     if (_bgfxInitialized) {
+        destroyOutputTarget();
         bgfx::shutdown();
         _bgfxInitialized = false;
     }
@@ -234,7 +263,7 @@ void BgfxContext::applyDisplay(const DisplaySettings& d) {
         } else {
             _resetFlags &= ~static_cast<uint32_t>(BGFX_RESET_VSYNC);
         }
-        if (_bgfxInitialized) {
+        if (_bgfxInitialized && !_headless) {
             bgfx::reset(_resetFlags, &_swapChain);
             bgfx::setViewRect(0, 0, 0, static_cast<uint16_t>(_width), static_cast<uint16_t>(_height));
             bgfx::setViewMode(0, bgfx::ViewMode::Sequential);
@@ -246,7 +275,7 @@ void BgfxContext::applyDisplay(const DisplaySettings& d) {
 }
 
 void BgfxContext::reconfigure(uint32_t msaaSamples, bool anisotropicFiltering) {
-    if (!_bgfxInitialized) {
+    if (!_bgfxInitialized || _headless) {
         return;
     }
     _msaaSamples = pickMsaaSamples(msaaSamples, _swapChain.formatDepthStencil);
@@ -277,12 +306,153 @@ void BgfxContext::handleResizeIfNeeded() {
     if (newWidth != _width || newHeight != _height) {
         _width = newWidth;
         _height = newHeight;
+        if (_headless) {
+            destroyOutputTarget();
+            createOutputTarget();
+            bgfx::setViewFrameBuffer(0, _output);
+            bgfx::setViewRect(0, 0, 0, static_cast<uint16_t>(_width), static_cast<uint16_t>(_height));
+            return;
+        }
         _swapChain.width = _width;
         _swapChain.height = _height;
         bgfx::reset(_resetFlags, &_swapChain);
         bgfx::setViewRect(0, 0, 0, static_cast<uint16_t>(_width), static_cast<uint16_t>(_height));
         bgfx::setViewMode(0, bgfx::ViewMode::Sequential);
     }
+}
+
+BackendReport BgfxContext::backendReport() const {
+    BackendReport r;
+    if (!_bgfxInitialized) {
+        r.supported = false;
+        r.problems.push_back("bgfx is not initialised");
+        return r;
+    }
+    const bgfx::Caps* caps = bgfx::getCaps();
+    r.rendererType = bgfx::getRendererType();
+    r.rendererName = bgfx::getRendererName(r.rendererType);
+    r.homogeneousDepth = caps->homogeneousDepth;
+    r.originBottomLeft = caps->originBottomLeft;
+    r.maxTextureSamplers = caps->limits.maxTextureSamplers;
+    r.maxTextureSize = caps->limits.maxTextureSize;
+    r.maxFrameBufferAttachments = caps->limits.maxFBAttachments;
+    const uint32_t rt = BGFX_CAPS_FORMAT_TEXTURE_FRAMEBUFFER;
+    r.float32RenderTarget = (caps->formats[bgfx::TextureFormat::R32F] & rt) != 0;
+    r.float32Depth = (caps->formats[bgfx::TextureFormat::D32F] & rt) != 0;
+    if (r.rendererType == bgfx::RendererType::Noop) {
+        return r; // draws nothing: nothing to require
+    }
+    const auto require = [&](bool ok, const char* what) {
+        if (!ok) {
+            r.supported = false;
+            r.problems.emplace_back(what);
+        }
+    };
+    require(r.maxTextureSamplers >= BackendReport::requiredSamplerSlots, "fewer than 16 texture sampler slots");
+    require(r.maxFrameBufferAttachments >= 2, "fewer than 2 frame buffer attachments");
+    require(r.maxTextureSize >= 4096, "maximum texture size below 4096");
+    require((caps->formats[bgfx::TextureFormat::RGBA16F] & rt) != 0, "no RGBA16F render targets (HDR post-processing)");
+    require((caps->formats[bgfx::TextureFormat::RGBA8] & rt) != 0 || (caps->formats[bgfx::TextureFormat::BGRA8] & rt) != 0,
+            "no 8-bit colour render targets");
+    // Optional: shadows and the viewshed degrade (they switch off) without R32F targets.
+    return r;
+}
+
+bool BgfxContext::createOutputTarget() {
+    const bgfx::Caps* caps = bgfx::getCaps();
+    const uint64_t sampler = BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP;
+    bgfx::TextureHandle textures[2] = {
+        bgfx::createTexture2D(static_cast<uint16_t>(_width), static_cast<uint16_t>(_height), false, 1,
+                              bgfx::TextureFormat::BGRA8, BGFX_TEXTURE_RT | sampler),
+        bgfx::createTexture2D(static_cast<uint16_t>(_width), static_cast<uint16_t>(_height), false, 1,
+                              _swapChain.formatDepthStencil, BGFX_TEXTURE_RT_WRITE_ONLY),
+    };
+    if (!bgfx::isValid(textures[0]) || !bgfx::isValid(textures[1])) {
+        for (bgfx::TextureHandle t : textures) {
+            if (bgfx::isValid(t)) {
+                bgfx::destroy(t);
+            }
+        }
+        return false;
+    }
+    _output = bgfx::createFrameBuffer(2, textures, true);
+    if (!bgfx::isValid(_output)) {
+        bgfx::destroy(textures[0]);
+        bgfx::destroy(textures[1]);
+        return false;
+    }
+    gOutput = _output;
+    (void)caps;
+    {
+        _readback = bgfx::createTexture2D(static_cast<uint16_t>(_width), static_cast<uint16_t>(_height), false, 1,
+                                          bgfx::TextureFormat::BGRA8,
+                                          BGFX_TEXTURE_BLIT_DST | BGFX_TEXTURE_READ_BACK | BGFX_SAMPLER_MIN_POINT |
+                                              BGFX_SAMPLER_MAG_POINT | BGFX_SAMPLER_MIP_POINT);
+    }
+    return true;
+}
+
+void BgfxContext::destroyOutputTarget() {
+    if (bgfx::isValid(_readback)) {
+        bgfx::destroy(_readback);
+        _readback = BGFX_INVALID_HANDLE;
+    }
+    if (bgfx::isValid(_output)) {
+        bgfx::destroy(_output);
+        _output = BGFX_INVALID_HANDLE;
+    }
+    gOutput = BGFX_INVALID_HANDLE;
+    _captureFrame = 0;
+}
+
+void BgfxContext::requestCapture(const std::string& pngPath) {
+    _capturePath = pngPath;
+}
+
+void BgfxContext::submitCapture() {
+    if (_capturePath.empty() || !_bgfxInitialized) {
+        return;
+    }
+    if (!_headless) {
+        bgfx::requestScreenShot(BGFX_INVALID_HANDLE, _capturePath.c_str());
+        _capturePath.clear();
+        return;
+    }
+    if (!bgfx::isValid(_readback) || _captureFrame != 0) {
+        if (!bgfx::isValid(_readback)) {
+            std::fprintf(stderr, "Screenshot: this renderer cannot read back the offscreen target.\n");
+            _capturePath.clear();
+        }
+        return;
+    }
+    constexpr bgfx::ViewId kBlitView = 100; // after every other view
+    bgfx::TextureRegion dst, src;
+    dst.init(_readback, 0, 0, static_cast<uint16_t>(_width), static_cast<uint16_t>(_height));
+    src.init(bgfx::getTexture(_output, 0), 0, 0, static_cast<uint16_t>(_width), static_cast<uint16_t>(_height));
+    bgfx::blit(kBlitView, dst, src);
+    _captureData.assign(size_t(_width) * _height * 4, 0);
+    bgfx::TextureRegion all;
+    all.init(_readback, 0, 0, static_cast<uint16_t>(_width), static_cast<uint16_t>(_height));
+    _captureFrame = bgfx::read(all, _captureData.data());
+    _captureFile = _capturePath;
+    _capturePath.clear();
+}
+
+void BgfxContext::finishFrame(uint32_t frameNumber) {
+    if (_captureFrame == 0 || frameNumber < _captureFrame) {
+        return;
+    }
+    bx::FileWriter writer;
+    bx::Error err;
+    if (!bx::open(&writer, _captureFile.c_str(), false, &err)) {
+        std::fprintf(stderr, "Screenshot: cannot open %s\n", _captureFile.c_str());
+    } else {
+        bimg::imageWritePng(&writer, _width, _height, _width * 4, _captureData.data(), bimg::TextureFormat::BGRA8, false, &err);
+        bx::close(&writer);
+        std::printf("Screenshot written: %s (%ux%u)\n", _captureFile.c_str(), _width, _height);
+    }
+    _captureFrame = 0;
+    _captureData.clear();
 }
 
 std::string BgfxContext::getShaderSubdir() const {

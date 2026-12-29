@@ -8,7 +8,7 @@
 #ifndef STYLE_SH
 #define STYLE_SH
 
-SAMPLER2D(s_styleLut, 9);
+SAMPLER2D(s_styleLut, 14);
 uniform vec4 u_styleParams; // x style active (> 0.5), y blend mode (0 highlight, 1 replace, 2 mix), z mix amount, w cell count
 
 void fetchStyle(float cell, out vec4 styleColor, out float stylePointSize)

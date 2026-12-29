@@ -25,6 +25,7 @@
 #include "EffectsPlanner.h"
 #include "OceanState.h"
 #include "PostProcess.h"
+#include "AnalysisRenderer.h"
 #include "ShadowRenderer.h"
 #include "EntityRenderer.h"
 #include "ImageryOverlayFactory.h"
@@ -209,6 +210,9 @@ struct GlobeViewer::Impl {
     SkyRenderer skyRenderer;
     // Visual effects: cascaded shadow maps, the HDR post-processing chain, the ocean.
     ShadowRenderer shadows;
+    AnalysisRenderer analysisRenderer;
+    SpatialAnalysis spatial;
+    std::string pendingCapture; // a screenshot to write after the next frame
     PostProcess postProcess;
     OceanState ocean;
     bgfx::ProgramHandle depthProgram = BGFX_INVALID_HANDLE; // eye-depth pre-pass (SSAO, edge detection)
@@ -761,12 +765,37 @@ bool GlobeViewer::Impl::initialize() {
         return false;
     }
 
+    {
+        const BackendReport report = bgfxContext.backendReport();
+        for (const std::string& problem : report.problems) {
+            std::fprintf(stderr, "Warning: %s on the %s renderer: %s.\n", "limited support", report.rendererName.c_str(),
+                         problem.c_str());
+        }
+    }
+
     if (!skyRenderer.init(bgfxContext)) {
         std::fprintf(stderr, "Failed to initialize SkyRenderer.\n");
     }
     if (!shadows.init(bgfxContext) || !shadows.supported()) {
         std::fprintf(stderr, "Note: shadow maps are not available on this renderer.\n");
     }
+    if (!analysisRenderer.init(bgfxContext) || !bgfx::isValid(analysisRenderer.casterProgram())) {
+        std::fprintf(stderr, "Note: the viewshed is not available on this renderer.\n");
+    }
+    spatial.setSurface(
+        [this](double lonDeg, double latDeg) -> std::optional<double> {
+            if (lastRenderedTiles.empty()) {
+                return std::nullopt;
+            }
+            constexpr double kTop = 12000.0;
+            const auto distance   = TilePicker::castRay(vectormath::toEcef({lonDeg, latDeg, kTop}),
+                                                        -vectormath::surfaceNormal(lonDeg, latDeg), lastRenderedTiles);
+            return distance ? std::optional<double>(kTop - *distance) : std::nullopt;
+        },
+        [this](const glm::dvec3& origin, const glm::dvec3& direction) {
+            // Visibility: a surface blocks the view from either side.
+            return TilePicker::castRay(origin, direction, lastRenderedTiles, true);
+        });
     if (!postProcess.init(bgfxContext) || !postProcess.supported()) {
         std::fprintf(stderr, "Note: the HDR post-processing chain is not available on this renderer.\n");
     }
@@ -775,8 +804,12 @@ bool GlobeViewer::Impl::initialize() {
     uHdrParams   = bgfx::createUniform("u_hdrParams", bgfx::UniformType::Vec4);
     {
         // The shadow cascades are drawn before the scene, whatever their view ids.
-        std::array<bgfx::ViewId, PostProcess::kOverlayView + 1> order{};
+        std::array<bgfx::ViewId, AnalysisRenderer::kFirstFaceView + 6> order{};
         size_t n = 0;
+        order[n++] = AnalysisRenderer::kClearView;
+        for (uint32_t i = 0; i < 6; ++i) {
+            order[n++] = AnalysisRenderer::faceView(i);
+        }
         order[n++] = ShadowRenderer::kClearView;
         for (uint32_t i = 0; i < 4; ++i) {
             order[n++] = ShadowRenderer::cascadeView(i);
@@ -1177,6 +1210,13 @@ bool GlobeViewer::Impl::renderFrame() {
     }
 
     bgfxContext.handleResizeIfNeeded();
+    if (bgfxContext.isHeadless()) {
+        // Views that draw "to the screen" go to the offscreen target (passes that render
+        // elsewhere set their own frame buffer after this).
+        for (bgfx::ViewId v = 0; v <= PostProcess::kOverlayView; ++v) {
+            bgfx::setViewFrameBuffer(v, bgfxContext.outputTarget());
+        }
+    }
     const uint32_t width  = bgfxContext.getWidth();
     const uint32_t height = bgfxContext.getHeight();
 
@@ -1307,6 +1347,21 @@ bool GlobeViewer::Impl::renderFrame() {
         fit.farPlane       = camera.getFarPlane();
         fit.toSun          = glm::dvec3(sunDirEcef);
         shadows.beginFrame(effectsPlan, config.shadows, fit);
+    }
+    {
+        analysisRenderer.setTerrain(config.terrainAnalysis);
+        analysisRenderer.setViewshed(config.viewshed);
+        std::optional<glm::dvec3> observer;
+        if (config.viewshed.enabled && camera.getSceneMode() == SceneMode::Scene3D) {
+            LonLatHeight o = config.viewshed.observer;
+            if (config.viewshed.observerRelativeToGround) {
+                if (const auto h = spatial.surfaceHeight(o.lonDeg, o.latDeg)) {
+                    o.heightMeters += *h;
+                }
+            }
+            observer = vectormath::toEcef(o);
+        }
+        analysisRenderer.beginFrame(camera.getPositionEcef(), observer);
     }
     {
         AtmosphereFrame atmosphere;
@@ -1527,6 +1582,7 @@ bool GlobeViewer::Impl::renderFrame() {
                 // Shadows received, atmosphere, clouds, night lights and the ocean.
                 skyRenderer.bindEnvironment(whiteTex, !isModel);
                 shadows.bindReceiver(whiteTex);
+                analysisRenderer.bindReceiver(whiteTex, true);
                 ocean.bind(prim, resolveTex(prim.waterMaskTexIndex, whiteTex), whiteTex, !isModel);
 
                 bgfx::setState(state);
@@ -1542,7 +1598,7 @@ bool GlobeViewer::Impl::renderFrame() {
                     // The same geometry again, depth only: into each shadow cascade
                     // and into the eye-depth buffer of SSAO.
                     if (prim.topology == PrimitiveTopology::TriangleList && prim.alphaCutoff < 0.0f &&
-                        (shadows.active() || postProcess.depthPassActive()) && wrap == 0.0) {
+                        (shadows.active() || postProcess.depthPassActive() || analysisRenderer.viewshedActive()) && wrap == 0.0) {
                         const auto submitDepth = [&](bgfx::ViewId view, bgfx::ProgramHandle program, uint64_t depthState) {
                             bgfx::setTransform(transforms, transformCount);
                             bgfx::setVertexBuffer(0, prim.vbh);
@@ -1560,6 +1616,13 @@ bool GlobeViewer::Impl::renderFrame() {
                                 shadows.bindCaster(cascade);
                                 submitDepth(ShadowRenderer::cascadeView(cascade), shadows.casterProgram(),
                                             shadows.casterState());
+                            }
+                        }
+                        if (analysisRenderer.viewshedActive()) {
+                            for (uint32_t face = 0; face < 6; ++face) {
+                                analysisRenderer.bindCaster(face);
+                                submitDepth(AnalysisRenderer::faceView(face), analysisRenderer.casterProgram(),
+                                            analysisRenderer.casterState());
                             }
                         }
                         if (postProcess.depthPassActive() && bgfx::isValid(depthProgram)) {
@@ -1785,7 +1848,7 @@ bool GlobeViewer::Impl::renderFrame() {
                              elapsed);
             }
             if (settledFrames >= 60 || timedOut) {
-                bgfx::requestScreenShot(BGFX_INVALID_HANDLE, config.screenshot.path.c_str());
+                bgfxContext.requestCapture(config.screenshot.path);
                 framesUntilExit = 3;
             }
         } else if (framesUntilExit-- == 0) {
@@ -1793,7 +1856,12 @@ bool GlobeViewer::Impl::renderFrame() {
         }
     }
 
-    bgfx::frame();
+    if (!pendingCapture.empty()) {
+        bgfxContext.requestCapture(pendingCapture);
+        pendingCapture.clear();
+    }
+    bgfxContext.submitCapture();
+    bgfxContext.finishFrame(bgfx::frame());
 
     {
         std::lock_guard<std::mutex> lock(mutex);
@@ -1997,6 +2065,7 @@ void GlobeViewer::Impl::shutdown() {
     advanced.shutdown();
     postProcess.shutdown();
     shadows.shutdown();
+    analysisRenderer.shutdown();
     ocean.shutdown();
     if (bgfx::isValid(depthProgram)) {
         bgfx::destroy(depthProgram);
@@ -2205,6 +2274,38 @@ bool GlobeViewer::setStyleSettings(const TilesetStyleSettings& style) {
 bool GlobeViewer::setPointCloudSettings(const PointCloudSettings& points) {
     return change([&](GlobeViewerConfig& c) { c.pointCloud = points; });
 }
+
+bool GlobeViewer::usesReversedDepth() const noexcept { return _impl->bgfxContext.isReversedZ(); }
+
+bool GlobeViewer::isHeadless() const noexcept { return _impl->bgfxContext.isHeadless(); }
+
+BackendReport GlobeViewer::backendReport() const { return _impl->bgfxContext.backendReport(); }
+
+bool GlobeViewer::setTerrainAnalysis(const TerrainAnalysisSettings& terrain) {
+    return change([&](GlobeViewerConfig& c) { c.terrainAnalysis = terrain; });
+}
+
+bool GlobeViewer::setViewshed(const ViewshedSettings& viewshed) {
+    return change([&](GlobeViewerConfig& c) { c.viewshed = viewshed; });
+}
+
+SpatialAnalysis& GlobeViewer::analysis() noexcept { return _impl->spatial; }
+
+LineOfSightResult GlobeViewer::addLineOfSight(
+    const LonLatHeight& observer,
+    const LonLatHeight& target,
+    const std::string& id,
+    const LineOfSightStyle& style) {
+    const LineOfSightResult result = _impl->spatial.lineOfSight(observer, target);
+    _impl->entityManager.removeEntity(id + "/visible");
+    _impl->entityManager.removeEntity(id + "/occluded");
+    for (Entity& e : SpatialAnalysis::lineOfSightEntities(result, id, style)) {
+        _impl->entityManager.addEntity(std::move(e));
+    }
+    return result;
+}
+
+void GlobeViewer::captureFrame(const std::string& pngPath) { _impl->pendingCapture = pngPath; }
 
 bool GlobeViewer::setShadowSettings(const ShadowSettings& shadows) {
     return change([&](GlobeViewerConfig& c) { c.shadows = shadows; });

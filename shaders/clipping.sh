@@ -2,7 +2,7 @@
 #ifndef CLIPPING_SH
 #define CLIPPING_SH
 
-SAMPLER2D(s_clipMask, 10);
+SAMPLER2D(s_clipMask, 15);
 uniform vec4 u_clipPlanes[8];  // dot(xyz, p) + w = distance from the plane, > 0 kept
 uniform vec4 u_clipParams;     // x plane count, y union (> 0.5), z edge width (m), w polygons: 0 off, 1 clip inside, 2 keep inside
 uniform vec4 u_clipEdgeColor;  // rgb, a = opacity of the edge band

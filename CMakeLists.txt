@@ -119,6 +119,7 @@ function(compile_bgfx_shader_profile PROFILE_NAME PLATFORM PROFILE_VS PROFILE_FS
     # Atmosphere clouds, shadow cascades, SSAO depth, and the post-processing chain.
     compile_bgfx_shader_stage(f ${PROFILE_NAME} ${PLATFORM} ${PROFILE_FS} "fs_clouds" "fs_clouds")
     compile_bgfx_shader_pair(${PROFILE_NAME} ${PLATFORM} ${PROFILE_VS} ${PROFILE_FS} "shadow")
+    compile_bgfx_shader_pair(${PROFILE_NAME} ${PLATFORM} ${PROFILE_VS} ${PROFILE_FS} "viewshed")
     compile_bgfx_shader_stage(v ${PROFILE_NAME} ${PLATFORM} ${PROFILE_VS} "vs_depth" "vs_depth")
     compile_bgfx_shader_stage(v ${PROFILE_NAME} ${PLATFORM} ${PROFILE_VS} "vs_post" "vs_post")
     foreach(PP_PASS bright down up ssao ssao_blur composite fxaa copy nightvision thermal edges)
@@ -142,6 +143,20 @@ else()
 endif()
 
 add_custom_target(compile_shaders ALL DEPENDS ${ALL_SHADER_OUTPUTS})
+
+# Compile every shader for the backends the host cannot run too, to catch shader errors that only
+# one backend's translator reports: Metal (MSL) and OpenGL ES 3.0 build on any host. (Direct3D
+# needs Microsoft's compiler: the "dx11" profile above is built on Windows.) The results go to
+# shaders/audit_*; they are checked, not loaded.
+option(CESIUM_BGFX_AUDIT_BACKENDS "Also compile all shaders for Metal and OpenGL ES (a check, off by default)" OFF)
+if(CESIUM_BGFX_AUDIT_BACKENDS)
+    set(ALL_SHADER_OUTPUTS "")
+    if(NOT APPLE)
+        compile_bgfx_shader_profile("audit_metal" osx metal metal)
+    endif()
+    compile_bgfx_shader_profile("audit_essl" android 300_es 300_es)
+    add_custom_target(compile_shaders_audit ALL DEPENDS ${ALL_SHADER_OUTPUTS})
+endif()
 
 # ------------------------------------------------------------------------------
 # 4. Library (static and shared)
@@ -187,6 +202,9 @@ set(CESIUM_BGFX_SOURCES
     src/ShadowCascades.cpp
     src/OceanState.cpp
     src/Fabric.cpp
+    src/SpatialAnalysis.cpp
+    src/AnalysisRenderer.cpp
+    src/c_api.cpp
 )
 
 set(CESIUM_BGFX_PUBLIC_LIBS
@@ -396,6 +414,56 @@ if(CESIUM_BGFX_BUILD_TESTS)
     target_include_directories(effects-gpu-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(effects-gpu-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})
     add_test(NAME effects_gpu COMMAND effects-gpu-test ${CMAKE_CURRENT_BINARY_DIR})
+
+    # Static audit of shader sampler slots, vertex texture fetches and uniform budgets (no GPU).
+    add_executable(shader-audit-test tests/shader_audit_test.cpp)
+    add_test(NAME shader_audit COMMAND shader-audit-test ${SHADER_SRC_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+
+    # Headless renderer: backend conventions and capabilities (skipped without a Vulkan device).
+    add_executable(backend-audit-test tests/backend_audit_test.cpp)
+    target_link_libraries(backend-audit-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})
+    add_test(NAME backend_audit COMMAND backend-audit-test)
+    set_tests_properties(backend_audit PROPERTIES SKIP_RETURN_CODE 77)
+
+    # The C99 API: the header must compile as strict C99; the test drives an offscreen viewer
+    # through it (skipped without a Vulkan device).
+    add_executable(c-api-test tests/c_api_test.c)
+    set_target_properties(c-api-test PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+    target_compile_options(c-api-test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -pedantic>)
+    target_link_libraries(c-api-test PRIVATE ${CESIUM_BGFX_TEST_TARGET} m)
+    set_target_properties(c-api-test PROPERTIES LINKER_LANGUAGE CXX)
+    add_test(NAME c_api_prepare COMMAND visual-test --write-tileset ${CMAKE_CURRENT_BINARY_DIR}/c_api/tileset)
+    set_tests_properties(c_api_prepare PROPERTIES FIXTURES_SETUP c_api_data)
+    add_test(NAME c_api COMMAND c-api-test ${CMAKE_CURRENT_BINARY_DIR}/c_api/tileset/tileset.json ${CMAKE_CURRENT_BINARY_DIR}/c_api)
+    set_tests_properties(c_api PROPERTIES FIXTURES_REQUIRED c_api_data SKIP_RETURN_CODE 77 TIMEOUT 240)
+
+    # The shared library through Python's ctypes (examples/python), when Python 3 is available.
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_FOUND AND CESIUM_BGFX_BUILD_SHARED)
+        add_test(NAME python_ctypes COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tests/python_ctypes_test.py
+                 $<TARGET_FILE:cesium_bgfx_shared> ${CMAKE_CURRENT_BINARY_DIR}/c_api/tileset/tileset.json ${CMAKE_CURRENT_BINARY_DIR}/c_api)
+        set_tests_properties(python_ctypes PROPERTIES FIXTURES_REQUIRED c_api_data SKIP_RETURN_CODE 77 TIMEOUT 240)
+    endif()
+
+    # Image comparison (SSIM / PSNR) and spatial analysis maths (no GPU).
+    add_executable(image-compare-test tests/image_compare_test.cpp)
+    target_link_libraries(image-compare-test PRIVATE ${CESIUM_BGFX_TEST_TARGET} CesiumImage bimg)
+    add_test(NAME image_compare COMMAND image-compare-test)
+
+    add_executable(spatial-analysis-test tests/spatial_analysis_test.cpp)
+    target_link_libraries(spatial-analysis-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})
+    add_test(NAME spatial_analysis COMMAND spatial-analysis-test)
+
+    # Visual regression: offscreen (headless Vulkan) frames against golden images. Skipped
+    # (exit code 77) where no Vulkan device, not even a software one, is available.
+    add_executable(visual-test tests/visual_test.cpp)
+    target_link_libraries(visual-test PRIVATE ${CESIUM_BGFX_TEST_TARGET} CesiumImage bimg)
+    foreach(VISUAL_SCENARIO tiles_overlay_reversedz pbr_shadows_atmosphere vectors_labels scene_columbus scene_2d terrain_analysis viewshed)
+        add_test(NAME visual_${VISUAL_SCENARIO}
+            COMMAND visual-test ${VISUAL_SCENARIO} ${CMAKE_CURRENT_BINARY_DIR}/visual
+                    ${CMAKE_CURRENT_SOURCE_DIR}/tests/golden ${CMAKE_CURRENT_SOURCE_DIR}/tests/data)
+        set_tests_properties(visual_${VISUAL_SCENARIO} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 240 LABELS visual)
+    endforeach()
 
     add_executable(auto-quality-test tests/auto_quality_test.cpp)
     target_link_libraries(auto-quality-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})

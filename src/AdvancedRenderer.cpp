@@ -21,8 +21,8 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 constexpr uint8_t kSlotOverlay[4] = {4, 5, 7, 8};
-constexpr uint8_t kSlotStyle = 9;
-constexpr uint8_t kSlotClipMask = 10;
+constexpr uint8_t kSlotStyle = 14;
+constexpr uint8_t kSlotClipMask = 15;
 
 constexpr uint64_t kPointSampler = BGFX_SAMPLER_MIN_POINT | BGFX_SAMPLER_MAG_POINT | BGFX_SAMPLER_MIP_POINT |
                                    BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP;
@@ -385,7 +385,7 @@ void AdvancedRenderer::beginFrame(const AdvancedFrame& frame) {
         bgfx::setViewRect(view, 0, 0, w, h);
         bgfx::setViewTransform(view, glm::value_ptr(frame.view), glm::value_ptr(frame.proj));
     }
-    bgfx::FrameBufferHandle none = BGFX_INVALID_HANDLE;
+    bgfx::FrameBufferHandle none = outputFrameBuffer();
     bgfx::setViewFrameBuffer(kPointView, _edlActive ? _edlTarget : none);
     bgfx::setViewClear(kPointView, BGFX_CLEAR_COLOR | BGFX_CLEAR_DEPTH, 0x00000000,
                        BgfxContext::clearDepthFor(_context->isReversedZ()), 0);

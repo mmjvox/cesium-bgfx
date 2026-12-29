@@ -364,6 +364,25 @@ viewer.setClippingPlanes(cut);
 
 The test viewer has `--style`, `--imagery-osm`, `--imagery-xyz`, `--imagery-arcgis`, `--imagery-wms`, `--split` and `--clip-height`.
 
+## Spatial analysis, headless rendering, C API, visual tests
+
+* **Spatial analysis** (`SpatialAnalysis.h`): 3D / geodesic / horizontal / vertical distances,
+  terrain-clamped polyline length, polygon area (geodesic and 3D), height above terrain,
+  line of sight (green visible / red occluded segments), a GPU **viewshed** and terrain
+  shading modes (elevation, slope, aspect, contour lines). See
+  [docs/SPATIAL_ANALYSIS.md](docs/SPATIAL_ANALYSIS.md).
+* **Headless / offscreen**: use `OffscreenWindow` instead of a window (Vulkan, no display
+  server) and `GlobeViewer::captureFrame()` for pixels. Backend differences, the sampler slot
+  table and the CI recipe are in [docs/BACKENDS.md](docs/BACKENDS.md).
+* **C API** (`include/cesium_bgfx/c_api.h`, C99, versioned): for Python / Rust / C# / Qt /
+  Flutter. Guide, Qt notes and a tested ctypes binding: [docs/EMBEDDING.md](docs/EMBEDDING.md),
+  `examples/python/`.
+* **Tests**: `cmake --build build && ctest --test-dir build --output-on-failure`. Tests that
+  need a GPU (`visual_*`, `backend_audit`, `c_api`, `python_ctypes`) run headless and are
+  *skipped* where no Vulkan device exists. `ctest -L visual` runs the golden-image comparisons;
+  refresh them with `CESIUM_BGFX_UPDATE_GOLDEN=1`. `-DCESIUM_BGFX_AUDIT_BACKENDS=ON` also
+  compiles every shader for Metal and OpenGL ES.
+
 ## Run the test viewer
 
 The viewer (`tests/viewer_test.cpp`) is an interactive program that exercises the
