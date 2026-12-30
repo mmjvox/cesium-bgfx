@@ -48,7 +48,9 @@ uniform vec4 u_surfaceFx;         // x = globe tile (surface effects apply, > 0.
 uniform vec4 u_waterParams;       // x = water: 0 unknown, 1 all water, 2 all land, 3 mask texture; y = procedural coastline (> 0.5), z = sea level (m), w = ocean on
 uniform vec4 u_eyeEcef;           // xyz = eye position in ECEF (m)
 
-const float PI = 3.14159265359;
+// A macro, not a global const: HLSL turns a non-static global const into a constant-buffer
+// entry that is never uploaded (it reads 0 on Direct3D).
+#define PI 3.14159265359
 
 vec3 srgbToLinear(vec3 c)
 {

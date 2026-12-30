@@ -8,7 +8,8 @@
 //   * one sampler name is not declared with two slots,
 //   * vertex shaders only sample with texture2DLod (implicit derivatives do not exist there,
 //     and D3D / Metal reject the plain form),
-//   * the uniform vec4 budget stays within what GLES 3.0 guarantees (224 fragment / 256 vertex).
+//   * the uniform vec4 budget stays within what GLES 3.0 guarantees (224 fragment / 256 vertex),
+//   * no top-level `const` globals (HLSL makes them never-uploaded constant-buffer entries that read 0).
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
@@ -140,6 +141,16 @@ int main(int argc, char** argv) {
         if (v.uniformVec4 > 256) fail(vs + ": " + std::to_string(v.uniformVec4) + " uniform vec4 in the vertex shader (limit 256)");
         if (f.uniformVec4 > 224) fail(fsName + ": " + std::to_string(f.uniformVec4) + " uniform vec4 in the fragment shader (limit 224)");
         std::printf("%-14s %-16s samplers %zu, uniform vec4 %d / %d\n", vs.c_str(), fsName.c_str(), bySlot.size(), v.uniformVec4, f.uniformVec4);
+    }
+    // A global const reads 0 on Direct3D: use #define. (Locals are indented; globals start in column 0.)
+    for (const auto& entry : fs::directory_iterator(shaderDir)) {
+        const std::string ext = entry.path().extension().string();
+        if (ext != ".sc" && ext != ".sh") continue;
+        const std::string text = readFile(entry.path());
+        static const std::regex globalConst(R"re((^|\n)const\s+(float|int|uint|vec[234]|mat[234])\s+\w+)re");
+        if (std::regex_search(text, globalConst)) {
+            fail(entry.path().filename().string() + ": top-level const (a constant-buffer entry reading 0 on Direct3D); use #define");
+        }
     }
     std::printf(failures ? "shader_audit: FAILED\n" : "shader_audit: ok (%zu programs)\n", programs.size());
     return failures ? 1 : 0;

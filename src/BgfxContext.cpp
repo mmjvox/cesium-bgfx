@@ -166,7 +166,10 @@ bool BgfxContext::init(const GlobeViewerConfig& config, Window& window) {
     init.reset = _resetFlags;
     init.callback = &gScreenshotCallback;
 
-    _swapChain = bgfx::SwapChain{};
+    // Start from bgfx's own swap chain defaults (BGRA8 colour format, two back buffers): a blank
+    // SwapChain{} has formatColor == Count, which the Direct3D 11 backend uses to index its format
+    // table before it falls back to a supported one, so the window's swap chain fails to be created.
+    _swapChain = init.swapChain;
     _swapChain.width = _headless ? 0 : _width;
     _swapChain.height = _headless ? 0 : _height;
     // A default-constructed SwapChain has no depth buffer, which silently turns

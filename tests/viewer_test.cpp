@@ -2,6 +2,8 @@
 // GlobeViewerConfig and hands it to GlobeViewer.
 #include "SdlWindow.h"
 
+#include <cesium_bgfx/OffscreenWindow.h>
+
 #include <cesium_bgfx/GlobeViewer.h>
 #include <cesium_bgfx/VectorMath.h>
 
@@ -21,6 +23,9 @@
 #include <vector>
 
 namespace {
+
+// Render without a window or display (needs --screenshot to see the result).
+bool gOffscreen = false;
 
 void printUsage(const char* argv0) {
     std::printf(
@@ -67,7 +72,7 @@ void printUsage(const char* argv0) {
         "  --loads <n>                 Simultaneous tile requests (default: 32)\n"
         "  --cache-mb <n>              Tile cache budget in MB (default: 1024)\n"
         "  --disk-cache [path]         Persistent HTTP cache (default path: temp dir)\n"
-        "  --renderer <gl|vk|mtl|d3d11> Force bgfx backend\n"
+        "  --renderer <gl|vk|mtl|d3d11|d3d12> Force bgfx backend\n"
         "  --gpu-vendor <nvidia|amd|intel|apple|0xID>  Prefer a GPU vendor\n"
         "Display:\n"
         "  --width <px> --height <px>  Window size / fullscreen video mode (default: 1920x1080)\n"
@@ -95,6 +100,7 @@ void printUsage(const char* argv0) {
         "  Space = play / pause, . and , = faster / slower, \\ = reverse, T = follow the last picked entity.\n"
         "  Click an object with the pick button to print its id and properties.\n"
         "Other:\n"
+        "  --offscreen                 Render without a window or display (Vulkan / Metal / Direct3D); use with --screenshot\n"
         "  --screenshot <file.png>     Save a PNG once visible tiles finish loading, then exit\n"
         "  --screenshot-timeout <sec>  Capture anyway after this long (default: 150)\n"
         "  --help                      Show this help message\n",
@@ -156,6 +162,8 @@ bool parseRenderer(const std::string& name, bgfx::RendererType::Enum& out) {
         out = bgfx::RendererType::Metal;
     } else if (name == "d3d11" || name == "dx11") {
         out = bgfx::RendererType::Direct3D11;
+    } else if (name == "d3d12" || name == "dx12") {
+        out = bgfx::RendererType::Direct3D12;
     } else {
         return false;
     }
@@ -247,6 +255,10 @@ ParseResult parseArgs(int argc, char** argv, cesium_bgfx::GlobeViewerConfig& con
         }
         if (arg == "--no-vsync") {
             display.vsync = false;
+            continue;
+        }
+        if (arg == "--offscreen") {
+            gOffscreen = true;
             continue;
         }
         if (arg == "--underground") {
@@ -677,7 +689,16 @@ int main(int argc, char** argv) {
         return parsed == ParseResult::Exit ? 0 : 2;
     }
 
-    auto window = SdlWindow::create(config.display);
+    std::shared_ptr<cesium_bgfx::Window> window;
+    if (gOffscreen) {
+        if (config.screenshot.path.empty()) {
+            std::fprintf(stderr, "--offscreen draws nothing to look at: add --screenshot <file.png>\n");
+            return 2;
+        }
+        window = std::make_shared<cesium_bgfx::OffscreenWindow>(config.display.width, config.display.height);
+    } else {
+        window = SdlWindow::create(config.display);
+    }
     if (!window) {
         return 1;
     }

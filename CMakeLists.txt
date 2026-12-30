@@ -269,7 +269,12 @@ if(CESIUM_BGFX_BUILD_STATIC)
     add_library(cesium_bgfx_static STATIC)
     cesium_bgfx_configure_library(cesium_bgfx_static)
     target_compile_definitions(cesium_bgfx_static PUBLIC CESIUM_BGFX_STATIC_DEFINE)
-    set_target_properties(cesium_bgfx_static PROPERTIES OUTPUT_NAME cesium_bgfx)
+    # On Windows the DLL's import library is also cesium_bgfx.lib: keep the two apart.
+    if(WIN32)
+        set_target_properties(cesium_bgfx_static PROPERTIES OUTPUT_NAME cesium_bgfx_static)
+    else()
+        set_target_properties(cesium_bgfx_static PROPERTIES OUTPUT_NAME cesium_bgfx)
+    endif()
     add_library(cesium_bgfx::static ALIAS cesium_bgfx_static)
 endif()
 
@@ -430,7 +435,10 @@ if(CESIUM_BGFX_BUILD_TESTS)
     add_executable(c-api-test tests/c_api_test.c)
     set_target_properties(c-api-test PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
     target_compile_options(c-api-test PRIVATE $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -pedantic>)
-    target_link_libraries(c-api-test PRIVATE ${CESIUM_BGFX_TEST_TARGET} m)
+    target_link_libraries(c-api-test PRIVATE ${CESIUM_BGFX_TEST_TARGET})
+    if(NOT MSVC)
+        target_link_libraries(c-api-test PRIVATE m)
+    endif()
     set_target_properties(c-api-test PROPERTIES LINKER_LANGUAGE CXX)
     add_test(NAME c_api_prepare COMMAND visual-test --write-tileset ${CMAKE_CURRENT_BINARY_DIR}/c_api/tileset)
     set_tests_properties(c_api_prepare PROPERTIES FIXTURES_SETUP c_api_data)
@@ -483,6 +491,15 @@ if(CESIUM_BGFX_BUILD_TESTS)
 
     add_executable(runtime-settings-test tests/runtime_settings_test.cpp)
     target_link_libraries(runtime-settings-test PRIVATE ${CESIUM_BGFX_TEST_TARGET} CesiumCurl CesiumImage SDL3::SDL3)
+
+    # Windows has no rpath: the executables need their DLLs (SDL3, and cesium_bgfx when shared) beside them.
+    if(WIN32)
+        foreach(DLL_USER cesium-bgfx-viewer thread-safety-test runtime-settings-test)
+            add_custom_command(TARGET ${DLL_USER} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_RUNTIME_DLLS:${DLL_USER}> $<TARGET_FILE_DIR:${DLL_USER}>
+                COMMAND_EXPAND_LISTS)
+        endforeach()
+    endif()
 
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(cesium-bgfx-viewer PRIVATE -Wall -Wextra)

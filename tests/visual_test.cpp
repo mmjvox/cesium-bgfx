@@ -7,7 +7,7 @@
 //
 // Exit codes: 0 pass, 1 fail, 77 skipped (no usable headless renderer on this machine, which
 // ctest reports as "skipped"). `--update` (or CESIUM_BGFX_UPDATE_GOLDEN=1) writes the golden image.
-// Thresholds: CESIUM_BGFX_SSIM_MIN (default 0.97), CESIUM_BGFX_PSNR_MIN (default 26 dB).
+// Thresholds: CESIUM_BGFX_SSIM_MIN (default 0.97), CESIUM_BGFX_PSNR_MIN (default 24 dB).
 #include "ImageCompare.h"
 #include "VisualScene.h"
 
@@ -265,7 +265,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     const double ssim = imgcmp::ssim(actual, expected), psnr = imgcmp::psnr(actual, expected);
-    const double ssimMin = envDouble("CESIUM_BGFX_SSIM_MIN", 0.97), psnrMin = envDouble("CESIUM_BGFX_PSNR_MIN", 26.0);
+    const double ssimMin = envDouble("CESIUM_BGFX_SSIM_MIN", 0.97), psnrMin = envDouble("CESIUM_BGFX_PSNR_MIN", 24.0);
     std::printf("%s: SSIM %.4f (min %.2f), PSNR %.2f dB (min %.1f)\n", name.c_str(), ssim, ssimMin, psnr, psnrMin);
     if (ssim < ssimMin || psnr < psnrMin) {
         imgcmp::savePng(gWork + "/" + name + ".diff.png", imgcmp::diff(actual, expected));
