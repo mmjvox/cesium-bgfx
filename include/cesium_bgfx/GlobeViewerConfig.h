@@ -88,6 +88,12 @@ struct CESIUM_BGFX_API QualitySettings {
     // How many descendants may load before an ancestor is shown instead.
     uint32_t loadingDescendantLimit = 40;
 
+    /// When true (the default), a tile is never replaced by its children until all of them are
+    /// ready to draw, so moving the camera cannot open holes (the black background showing
+    /// through, as there is no globe surface behind the tiles) where finer tiles are still
+    /// loading; the coarser tile stays visible instead. Refinement can take a little longer.
+    bool forbidHoles = true;
+
     // When true, the viewer replaces the values above with a preset chosen
     // for the detected hardware (see QualityPreset::Auto). Set it back to
     // false, or change a value after applying, to keep manual values.

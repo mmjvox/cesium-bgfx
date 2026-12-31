@@ -26,6 +26,9 @@ namespace {
 
 // Render without a window or display (needs --screenshot to see the result).
 bool gOffscreen = false;
+// Test aid: after the scene has loaded, pan the camera by itself like a mouse drag and save frames
+// into this directory (works with a real window too, unlike --screenshot which stops at the first one).
+std::string gDragTestDir;
 
 void printUsage(const char* argv0) {
     std::printf(
@@ -100,6 +103,7 @@ void printUsage(const char* argv0) {
         "  Space = play / pause, . and , = faster / slower, \\ = reverse, T = follow the last picked entity.\n"
         "  Click an object with the pick button to print its id and properties.\n"
         "Other:\n"
+        "  --allow-holes               Refine faster, but let holes show while finer tiles load (default: coarser tiles stay until all children are ready)\n"
         "  --offscreen                 Render without a window or display (Vulkan / Metal / Direct3D); use with --screenshot\n"
         "  --screenshot <file.png>     Save a PNG once visible tiles finish loading, then exit\n"
         "  --screenshot-timeout <sec>  Capture anyway after this long (default: 150)\n"
@@ -261,6 +265,10 @@ ParseResult parseArgs(int argc, char** argv, cesium_bgfx::GlobeViewerConfig& con
             gOffscreen = true;
             continue;
         }
+        if (arg == "--drag-test" && i + 1 < argc) {
+            gDragTestDir = argv[++i];
+            continue;
+        }
         if (arg == "--underground") {
             config.scene.undergroundInspection = true;
             config.scene.globeTranslucency.undergroundColor = {0.06f, 0.05f, 0.04f, 0.92f};
@@ -291,6 +299,10 @@ ParseResult parseArgs(int argc, char** argv, cesium_bgfx::GlobeViewerConfig& con
         }
         if (arg == "--smoke") {
             vector.smoke = true;
+            continue;
+        }
+        if (arg == "--allow-holes") {
+            quality.forbidHoles = false;
             continue;
         }
         if (arg == "--no-aniso") {
@@ -679,6 +691,52 @@ bool loadVectorData(cesium_bgfx::GlobeViewer& viewer, cesium_bgfx::GlobeViewerCo
     return true;
 }
 
+// Warm up (load the scene), then drive the real input path with synthetic mouse events: a left drag
+// (spin), a right drag (zoom) and a middle drag (tilt), repeated, saving frames along the way.
+int runDragTest(cesium_bgfx::GlobeViewer& viewer, const std::string& dir) {
+    if (!viewer.initialize()) {
+        return 1;
+    }
+    for (int i = 0; i < 1200 && viewer.renderFrame(); ++i) {
+    }
+    using cesium_bgfx::MouseButton;
+    auto& input = viewer.input();
+    const double cx = static_cast<double>(viewer.config().display.width) / 2.0, cy = static_cast<double>(viewer.config().display.height) / 2.0;
+    int shot = 0;
+    const auto frames = [&](int n, bool capture) {
+        for (int f = 0; f < n; ++f) {
+            viewer.renderFrame();
+        }
+        if (capture) {
+            char name[512];
+            std::snprintf(name, sizeof name, "%s/drag%03d.png", dir.c_str(), shot++);
+            viewer.captureFrame(name);
+            for (int f = 0; f < 3; ++f) {
+                viewer.renderFrame();
+            }
+        }
+    };
+    const auto drag = [&](MouseButton button, double dx, double dy, int steps) {
+        input.onCursorPos(cx, cy);
+        input.onMouseButton(button, true, 0);
+        for (int i = 1; i <= steps; ++i) {
+            input.onCursorPos(cx + dx * i / steps, cy + dy * i / steps);
+            frames(1, i % 3 == 0);
+        }
+        input.onMouseButton(button, false, 0);
+    };
+    for (int round = 0; round < 6; ++round) {
+        drag(MouseButton::Left, 300.0, 60.0, 30);   // spin
+        drag(MouseButton::Right, 0.0, -80.0, 15);   // zoom in
+        drag(MouseButton::Middle, 0.0, 70.0, 15);   // tilt
+        drag(MouseButton::Left, -300.0, -40.0, 30);
+        drag(MouseButton::Right, 0.0, 120.0, 15);   // zoom out
+        frames(60, true);
+    }
+    viewer.shutdown();
+    return 0;
+}
+
 int main(int argc, char** argv) {
     cesium_bgfx::GlobeViewerConfig config;
     config.handleQuitSignals = true;
@@ -705,6 +763,9 @@ int main(int argc, char** argv) {
     cesium_bgfx::GlobeViewer viewer(config, window);
     if (!loadVectorData(viewer, config, vectorArgs)) {
         return 2;
+    }
+    if (!gDragTestDir.empty()) {
+        return runDragTest(viewer, gDragTestDir);
     }
     return viewer.run();
 }

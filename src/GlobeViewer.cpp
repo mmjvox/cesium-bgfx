@@ -464,6 +464,7 @@ void GlobeViewer::Impl::createTileset() {
     tilesetOptions.maximumCachedBytes           = config.hardware.maximumCachedBytes;
     tilesetOptions.maximumSimultaneousTileLoads = config.hardware.maximumSimultaneousTileLoads;
     tilesetOptions.loadingDescendantLimit       = config.quality.loadingDescendantLimit;
+    tilesetOptions.forbidHoles                  = config.quality.forbidHoles;
     // Siblings outside the view cost bandwidth without adding detail on screen
     // (CesiumJS does not preload them either).
     tilesetOptions.preloadSiblings = false;
@@ -615,6 +616,7 @@ bool GlobeViewer::Impl::apply(GlobeViewerConfig next) {
         auto& options                       = tileset->getOptions();
         options.maximumScreenSpaceError      = next.quality.maximumScreenSpaceError;
         options.loadingDescendantLimit       = next.quality.loadingDescendantLimit;
+        options.forbidHoles                  = next.quality.forbidHoles;
         options.maximumSimultaneousTileLoads = next.hardware.maximumSimultaneousTileLoads;
         options.maximumCachedBytes           = next.hardware.maximumCachedBytes;
         if (overlayChanged) {

@@ -130,6 +130,7 @@ const std::map<std::string, KeyInfo>& keys() {
         KEY_NUM("quality.maximumScreenSpaceError", c.quality.maximumScreenSpaceError)
         KEY_NUM("quality.msaaSamples", c.quality.msaaSamples)
         KEY_BOOL("quality.anisotropicFiltering", c.quality.anisotropicFiltering)
+        KEY_BOOL("quality.forbidHoles", c.quality.forbidHoles)
         KEY_BOOL("quality.autoDetect", c.quality.autoDetect)
         KEY_BOOL("quality.adaptive.enabled", c.quality.adaptive.enabled)
         KEY_NUM("quality.adaptive.targetFps", c.quality.adaptive.targetFps)
