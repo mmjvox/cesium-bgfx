@@ -92,6 +92,19 @@ uint32_t pickMsaaSamples(uint32_t requested, bgfx::TextureFormat::Enum depthForm
 // Whether the back buffer can use a 32-bit float depth buffer on the active
 // backend. OpenGL is excluded: its default framebuffer is created by the window
 // system, so bgfx cannot ask for a float depth buffer there.
+// The float depth format for a window's back buffer. Metal attaches a depth-only format together
+// with a separate Stencil8 texture, which some Metal drivers reject ("depth and stencil must have a
+// combined pixel format"): there the combined D32FS8 (also 32-bit float depth) is used.
+bgfx::TextureFormat::Enum windowFloatDepthFormat() {
+    if (bgfx::getRendererType() == bgfx::RendererType::Metal) {
+        const bgfx::Caps* caps = bgfx::getCaps();
+        if ((caps->formats[bgfx::TextureFormat::D32FS8] & BGFX_CAPS_FORMAT_TEXTURE_FRAMEBUFFER) != 0) {
+            return bgfx::TextureFormat::D32FS8;
+        }
+    }
+    return bgfx::TextureFormat::D32F;
+}
+
 bool supportsFloatDepth() {
     switch (bgfx::getRendererType()) {
         case bgfx::RendererType::Vulkan:
@@ -228,9 +241,10 @@ bool BgfxContext::init(const GlobeViewerConfig& config, Window& window) {
         }
     } else {
         uint32_t bestMsaa = pickMsaaSamples(msaaSamples, bgfx::TextureFormat::D24S8);
-        if (supportsFloatDepth() && pickMsaaSamples(msaaSamples, bgfx::TextureFormat::D32F) >= bestMsaa) {
-            _swapChain.formatDepthStencil = bgfx::TextureFormat::D32F;
-            bestMsaa = pickMsaaSamples(msaaSamples, bgfx::TextureFormat::D32F);
+        const bgfx::TextureFormat::Enum floatDepth = windowFloatDepthFormat();
+        if (supportsFloatDepth() && pickMsaaSamples(msaaSamples, floatDepth) >= bestMsaa) {
+            _swapChain.formatDepthStencil = floatDepth;
+            bestMsaa = pickMsaaSamples(msaaSamples, floatDepth);
             _reversedZ = true;
         }
         if (bestMsaa != _msaaSamples || _reversedZ) {

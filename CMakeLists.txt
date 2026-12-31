@@ -65,6 +65,16 @@ set(BGFX_SHADER_INCLUDE_DIR "${CMAKE_BINARY_DIR}/_deps/bgfx-src/src")
 
 # Helper: compiles one shader (VS_BASE/FS_BASE name the source, OUT_NAME the .bin)
 # for a given bgfx backend profile. Extra arguments are shaderc --define values.
+# When cross-compiling (e.g. Android) the shaderc target is built for the target
+# and cannot run on the host; point this at a host-built shaderc instead.
+set(CESIUM_BGFX_HOST_SHADERC "" CACHE FILEPATH "Host shaderc executable to use when cross-compiling")
+if(CESIUM_BGFX_HOST_SHADERC)
+    set(SHADERC_COMMAND "${CESIUM_BGFX_HOST_SHADERC}")
+    set(SHADERC_DEPENDS "")
+else()
+    set(SHADERC_COMMAND "$<TARGET_FILE:shaderc>")
+    set(SHADERC_DEPENDS shaderc)
+endif()
 file(GLOB SHADER_HEADERS "${SHADER_SRC_DIR}/*.sh")
 function(compile_bgfx_shader_stage STAGE PROFILE_NAME PLATFORM PROFILE SRC_NAME OUT_NAME)
     set(OUT_DIR "${SHADER_OUT_DIR}/${PROFILE_NAME}")
@@ -80,7 +90,7 @@ function(compile_bgfx_shader_stage STAGE PROFILE_NAME PLATFORM PROFILE SRC_NAME 
     endif()
     add_custom_command(
         OUTPUT "${OUT}"
-        COMMAND $<TARGET_FILE:shaderc>
+        COMMAND ${SHADERC_COMMAND}
             -f "${IN}"
             -o "${OUT}"
             --type ${STAGE}
@@ -90,7 +100,7 @@ function(compile_bgfx_shader_stage STAGE PROFILE_NAME PLATFORM PROFILE SRC_NAME 
             -i "${BGFX_SHADER_INCLUDE_DIR}"
             -i "${SHADER_SRC_DIR}"
             ${DEFINE_ARGS}
-        DEPENDS shaderc "${IN}" "${VARYING_DEF}" ${SHADER_HEADERS}
+        DEPENDS ${SHADERC_DEPENDS} "${IN}" "${VARYING_DEF}" ${SHADER_HEADERS}
         COMMENT "Compiling ${OUT_NAME}.sc (${PROFILE_NAME})"
         VERBATIM
     )
