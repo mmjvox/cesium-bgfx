@@ -195,6 +195,7 @@ struct GlobeViewer::Impl {
     void refreshAppearances();
     void makeAdaptive();
     void armScreenshot();
+    bool hudSupported() const;
     bool apply(GlobeViewerConfig next);
     bool restartGraphics(GlobeViewerConfig next);
     void handleActions();
@@ -538,6 +539,16 @@ void GlobeViewer::Impl::makeAdaptive() {
                 config.quality.maximumScreenSpaceError, config.quality.adaptive.maxScreenSpaceError);
 }
 
+// bgfx's debug-text HUD cannot be drawn into the headless offscreen target on Qualcomm Adreno (Android):
+// the driver crashes creating the HUD's pipeline (vkCreateGraphicsPipelines). The HUD works in a window.
+bool GlobeViewer::Impl::hudSupported() const {
+    if (!bgfxContext.isHeadless()) {
+        return true;
+    }
+    const bgfx::Caps* caps = bgfx::getCaps();
+    return !(caps && caps->vendorId == BGFX_PCI_ID_QUALCOMM);
+}
+
 void GlobeViewer::Impl::armScreenshot() {
     screenshotMode  = !config.screenshot.path.empty();
     settledFrames   = 0;
@@ -545,7 +556,7 @@ void GlobeViewer::Impl::armScreenshot() {
     nextProgressLog = 5.0;
     framesSinceLog  = 0;
     screenshotStart = std::chrono::steady_clock::now();
-    bgfx::setDebug(screenshotMode ? BGFX_DEBUG_NONE : BGFX_DEBUG_TEXT);
+    bgfx::setDebug(screenshotMode || !hudSupported() ? BGFX_DEBUG_NONE : BGFX_DEBUG_TEXT);
 }
 
 // Applies a complete new configuration to the running viewer, changing only

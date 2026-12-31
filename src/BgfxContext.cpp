@@ -261,7 +261,11 @@ bool BgfxContext::init(const GlobeViewerConfig& config, Window& window) {
         }
     }
 
-    bgfx::setDebug(BGFX_DEBUG_TEXT);
+    // The debug-text HUD cannot be drawn into the headless offscreen target on Qualcomm Adreno: the Vulkan
+    // driver crashes creating its pipeline (vkCreateGraphicsPipelines). It works in a window.
+    const bgfx::Caps* hudCaps = bgfx::getCaps();
+    const bool hudCrashesDriver = _headless && hudCaps && hudCaps->vendorId == BGFX_PCI_ID_QUALCOMM;
+    bgfx::setDebug(hudCrashesDriver ? BGFX_DEBUG_NONE : BGFX_DEBUG_TEXT);
     applyViewClear();
     bgfx::setViewRect(0, 0, 0, static_cast<uint16_t>(_width), static_cast<uint16_t>(_height));
     bgfx::setViewMode(0, bgfx::ViewMode::Sequential);
