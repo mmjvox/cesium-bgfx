@@ -1,0 +1,1 @@
+--renderer vk --ion-token YOUR_CESIUM_ION_TOKEN --quality low --msaa 1
