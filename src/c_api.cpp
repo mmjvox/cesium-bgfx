@@ -127,6 +127,7 @@ const std::map<std::string, KeyInfo>& keys() {
         KEY_BOOL("display.resizable", c.display.resizable)
         KEY_BOOL("display.vsync", c.display.vsync)
         KEY_NUM("display.maxFps", c.display.maxFps)
+        KEY_BOOL("display.hud", c.display.hud)
         KEY_NUM("quality.maximumScreenSpaceError", c.quality.maximumScreenSpaceError)
         KEY_NUM("quality.msaaSamples", c.quality.msaaSamples)
         KEY_BOOL("quality.anisotropicFiltering", c.quality.anisotropicFiltering)

@@ -110,6 +110,7 @@ struct ViewerPanel::Impl {
     char asset[32] = {};
     bool showToken = false;
     bool remember = false;
+    bool hud = true;
     int quality = -1; // index into kQualities; -1 = as started
     int sceneMode = 0;
     float lon = -122.4194F;
@@ -267,6 +268,13 @@ struct ViewerPanel::Impl {
             }
         }
 
+        ImGui::SeparatorText("Display");
+        if (ImGui::Checkbox("Show HUD (statistics and help text)", &hud)) {
+            cesium_bgfx::DisplaySettings display = viewer.config().display;
+            display.hud = hud;
+            viewer.setDisplay(display);
+        }
+
         ImGui::SeparatorText("Camera");
         keyButton("Home", SDLK_R, 4, true);
         holdButton("Zoom +", SDLK_E, 4, false);
@@ -373,6 +381,7 @@ std::unique_ptr<ViewerPanel> ViewerPanel::create(cesium_bgfx::GlobeViewer& viewe
     if (assetId > 0 && assetId != kGoogleTilesAssetId) {
         std::snprintf(s.asset, sizeof(s.asset), "%lld", static_cast<long long>(assetId));
     }
+    s.hud = viewer.config().display.hud;
     s.status = initial.empty() ? "Paste your Cesium ion token and click Load." : "Token ready. Click Load to (re)load.";
     return std::unique_ptr<ViewerPanel>(new ViewerPanel(std::move(impl)));
 }

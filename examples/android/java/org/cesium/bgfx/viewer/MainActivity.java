@@ -60,6 +60,7 @@ public class MainActivity extends SDLActivity {
     private EditText tokenField;
     private EditText assetField;
     private EditText extraField;
+    private CheckBox hideHud;
     private TextView status;
 
     @Override
@@ -139,12 +140,16 @@ public class MainActivity extends SDLActivity {
                 .putString("extra", extra)
                 .putFloat("scale", scale)
                 .putInt("quality", quality)
+                .putBoolean("hideHud", hideHud.isChecked())
                 .commit(); // synchronous: the process is killed right after
 
         StringBuilder args = new StringBuilder("--renderer vk --msaa 1 --quality ")
                 .append(QUALITY_NAMES[quality].toLowerCase()).append(" --ion-token ").append(token);
         if (!asset.isEmpty()) {
             args.append(" --ion-asset ").append(asset);
+        }
+        if (hideHud.isChecked()) {
+            args.append(" --no-hud");
         }
         if (!extra.isEmpty()) {
             args.append(' ').append(extra);
@@ -328,6 +333,12 @@ public class MainActivity extends SDLActivity {
         content.addView(label("Extra viewer options (e.g. --lon 2.29 --lat 48.86 --sse 24)"));
         extraField = field("--help lists all options", prefs.getString("extra", ""), true);
         content.addView(extraField);
+        hideHud = new CheckBox(this);
+        hideHud.setText("Hide the HUD text (applies on Load; data credits stay)");
+        hideHud.setTextColor(Color.LTGRAY);
+        hideHud.setTextSize(12);
+        hideHud.setChecked(prefs.getBoolean("hideHud", false));
+        content.addView(hideHud);
 
         // Quality.
         content.addView(label("Quality (now; Load keeps it for next time)"));

@@ -1732,110 +1732,112 @@ bool GlobeViewer::Impl::renderFrame() {
 
     // HUD overlay via bgfx debug text.
     bgfx::dbgTextClear();
-    bgfx::dbgTextPrintf(0, 0, 0x0f, "cesium-bgfx [%s] | Tiles: %u | Draws: %u | Sun Az/El: %.0f / %.0f deg",
-                        bgfx::getRendererName(bgfx::getRendererType()), renderedTiles, drawCalls,
-                        config.lighting.sunAzimuthDeg, config.lighting.sunElevationDeg);
-    bgfx::dbgTextPrintf(0, 1, 0x07, "Target: (%.4f, %.4f) | Alt: %.1f m | Near/Far: %.2f / %.0f m | SSE %.1f",
-                        camera.getTargetLongitudeDeg(), camera.getTargetLatitudeDeg(),
-                        camera.getAltitudeMeters(), camera.getNearPlane(), camera.getFarPlane(),
-                        tileset ? tileset->getOptions().maximumScreenSpaceError
-                                : config.quality.maximumScreenSpaceError);
-    if (camera.getSceneMode() != SceneMode::Scene3D || morph.isMorphing() || config.scene.terrainExaggeration != 1.0) {
-        static const char* const kModes[] = {"3D", "2D", "Columbus view"};
-        bgfx::dbgTextPrintf(0, 8, 0x0e, "Scene: %s%s | morph %.0f%% | %s | exaggeration x%g",
-                            kModes[static_cast<int>(morph.mode())], morph.isMorphing() ? " (morphing)" : "",
-                            morph.morphTime() * 100.0,
-                            projection.type() == MapProjectionType::WebMercator ? "Web Mercator" : "Geographic",
-                            config.scene.terrainExaggeration);
-    }
-    if (effectsPlan.any()) {
-        bgfx::dbgTextPrintf(0, 9, 0x0d, "FX: %s%s%s%s%s%s%s%s%s | shed level %d",
-                            effectsPlan.shadows ? "shadows " : "", effectsPlan.physicalAtmosphere ? "atmosphere " : "",
-                            effectsPlan.clouds ? "clouds " : "", effectsPlan.ocean ? "ocean " : "",
-                            effectsPlan.nightLights ? "lights " : "", postProcess.active() ? "HDR " : "",
-                            effectsPlan.ssao && postProcess.active() ? "SSAO " : "",
-                            effectsPlan.bloom && postProcess.active() ? "bloom " : "",
-                            effectsPlan.fxaa && postProcess.active() ? "FXAA" : "",
-                            adaptiveQuality ? adaptiveQuality->effectsLevel() : 0);
-    }
-    if (lastPick.hit) {
-        bgfx::dbgTextPrintf(
-            0, 2, 0x0a, "Pick [%s]: Lat %.5f, Lon %.5f, H %.1fm | FeatureID: %lld | Props: %zu",
-            lastPick.hitGeometry ? "Mesh" : "WGS84", lastPick.latitudeDeg, lastPick.longitudeDeg,
-            lastPick.heightMeters, static_cast<long long>(lastPick.featureId), lastPick.metadata.size());
-    }
-    if (!lastPick.entityId.empty()) {
-        bgfx::dbgTextPrintf(0, 5, 0x0e, "Entity: %s | %s | %zu properties", lastPick.entityId.c_str(),
-                            lastPick.entityName.c_str(), lastPick.metadata.size());
-    }
-    if (entityRenderer.stats().entities > 0) {
-        bgfx::dbgTextPrintf(0, 6, 0x08, "Entities: %u | Vector draws: %u%s", entityRenderer.stats().entities,
-                            entityRenderer.stats().drawCalls,
-                            entityRenderer.stats().pending > 0 ? " | building..." : "");
-    }
-    {
-        const ClockSettings c = clock.settings();
-        const char* rangeName = c.range == ClockRange::Clamped ? "clamped" : c.range == ClockRange::LoopStop ? "loop" : "unbounded";
-        bgfx::dbgTextPrintf(0, 7, 0x0b, "Time: %s | x%g | %s | %s%s%s", simTime.toIso8601(1).c_str(), c.multiplier,
-                            c.shouldAnimate && c.multiplier != 0.0 ? "playing" : "paused", rangeName,
-                            trackedEntity.empty() ? "" : " | tracking ", trackedEntity.c_str());
-    }
-    // Help line from the bindings in effect (first binding of each action).
-    {
-        const ControlSettings& controls = input.settings();
-        const auto firstBinding         = [&](ControlAction action) {
-            const ActionControl& control = controls[action];
-            if (!controls.enabled || !control.enabled) {
-                return std::string();
-            }
-            for (const InputBinding& binding : control.bindings) {
-                if (binding.kind != InputBinding::Kind::None) {
-                    return toString(binding);
-                }
-            }
-            return std::string();
-        };
-        std::string help;
-        const auto add = [&](ControlAction action, const char* label) {
-            const std::string key = firstBinding(action);
-            if (!key.empty()) {
-                help += (help.empty() ? "" : " | ") + key + "=" + label;
-            }
-        };
-        add(ControlAction::Spin, "Spin");
-        add(ControlAction::Zoom, "Zoom");
-        add(ControlAction::Tilt, "Tilt");
-        add(ControlAction::Look, "Look");
-        add(ControlAction::FlyTo, "FlyTo");
-        add(ControlAction::ResetView, "Home");
-        add(ControlAction::Pick, "Pick");
-        add(ControlAction::SunAzimuthDecrease, "Sun");
-        add(ControlAction::ClockTogglePlay, "Play/Pause");
-        add(ControlAction::ClockFaster, "Faster");
-        add(ControlAction::ClockSlower, "Slower");
-        add(ControlAction::ClockReverse, "Reverse");
-        add(ControlAction::ToggleTracking, "Track");
-        add(ControlAction::SceneMode3D, "3D");
-        add(ControlAction::SceneMode2D, "2D");
-        add(ControlAction::SceneModeColumbus, "Columbus");
-        add(ControlAction::Quit, "Quit");
-        bgfx::dbgTextPrintf(0, 3, 0x08, "%s", help.c_str());
-
-        std::string toggles;
-        const auto addToggle = [&](ControlAction action, const char* label, bool on) {
-            const std::string key = firstBinding(action);
-            if (!key.empty()) {
-                toggles += (toggles.empty() ? "" : " ") + key + "=" + label + ":" + (on ? "on" : "off");
-            }
-        };
-        addToggle(ControlAction::ToggleFullscreen, "Fullscreen", config.display.fullscreen);
-        addToggle(ControlAction::ToggleVsync, "VSync", config.display.vsync);
-        addToggle(ControlAction::ToggleDiskCache, "DiskCache", config.hardware.diskCache.enabled);
-        const std::string quality = firstBinding(ControlAction::QualityAuto);
-        if (!quality.empty()) {
-            toggles += (toggles.empty() ? "" : " ") + quality + "..=Quality(Auto,Low..Ultra)";
+    if (config.display.hud) {
+        bgfx::dbgTextPrintf(0, 0, 0x0f, "cesium-bgfx [%s] | Tiles: %u | Draws: %u | Sun Az/El: %.0f / %.0f deg",
+                            bgfx::getRendererName(bgfx::getRendererType()), renderedTiles, drawCalls,
+                            config.lighting.sunAzimuthDeg, config.lighting.sunElevationDeg);
+        bgfx::dbgTextPrintf(0, 1, 0x07, "Target: (%.4f, %.4f) | Alt: %.1f m | Near/Far: %.2f / %.0f m | SSE %.1f",
+                            camera.getTargetLongitudeDeg(), camera.getTargetLatitudeDeg(),
+                            camera.getAltitudeMeters(), camera.getNearPlane(), camera.getFarPlane(),
+                            tileset ? tileset->getOptions().maximumScreenSpaceError
+                                    : config.quality.maximumScreenSpaceError);
+        if (camera.getSceneMode() != SceneMode::Scene3D || morph.isMorphing() || config.scene.terrainExaggeration != 1.0) {
+            static const char* const kModes[] = {"3D", "2D", "Columbus view"};
+            bgfx::dbgTextPrintf(0, 8, 0x0e, "Scene: %s%s | morph %.0f%% | %s | exaggeration x%g",
+                                kModes[static_cast<int>(morph.mode())], morph.isMorphing() ? " (morphing)" : "",
+                                morph.morphTime() * 100.0,
+                                projection.type() == MapProjectionType::WebMercator ? "Web Mercator" : "Geographic",
+                                config.scene.terrainExaggeration);
         }
-        bgfx::dbgTextPrintf(0, 4, 0x08, "%s | %ux MSAA", toggles.c_str(), bgfxContext.getMsaaSamples());
+        if (effectsPlan.any()) {
+            bgfx::dbgTextPrintf(0, 9, 0x0d, "FX: %s%s%s%s%s%s%s%s%s | shed level %d",
+                                effectsPlan.shadows ? "shadows " : "", effectsPlan.physicalAtmosphere ? "atmosphere " : "",
+                                effectsPlan.clouds ? "clouds " : "", effectsPlan.ocean ? "ocean " : "",
+                                effectsPlan.nightLights ? "lights " : "", postProcess.active() ? "HDR " : "",
+                                effectsPlan.ssao && postProcess.active() ? "SSAO " : "",
+                                effectsPlan.bloom && postProcess.active() ? "bloom " : "",
+                                effectsPlan.fxaa && postProcess.active() ? "FXAA" : "",
+                                adaptiveQuality ? adaptiveQuality->effectsLevel() : 0);
+        }
+        if (lastPick.hit) {
+            bgfx::dbgTextPrintf(
+                0, 2, 0x0a, "Pick [%s]: Lat %.5f, Lon %.5f, H %.1fm | FeatureID: %lld | Props: %zu",
+                lastPick.hitGeometry ? "Mesh" : "WGS84", lastPick.latitudeDeg, lastPick.longitudeDeg,
+                lastPick.heightMeters, static_cast<long long>(lastPick.featureId), lastPick.metadata.size());
+        }
+        if (!lastPick.entityId.empty()) {
+            bgfx::dbgTextPrintf(0, 5, 0x0e, "Entity: %s | %s | %zu properties", lastPick.entityId.c_str(),
+                                lastPick.entityName.c_str(), lastPick.metadata.size());
+        }
+        if (entityRenderer.stats().entities > 0) {
+            bgfx::dbgTextPrintf(0, 6, 0x08, "Entities: %u | Vector draws: %u%s", entityRenderer.stats().entities,
+                                entityRenderer.stats().drawCalls,
+                                entityRenderer.stats().pending > 0 ? " | building..." : "");
+        }
+        {
+            const ClockSettings c = clock.settings();
+            const char* rangeName = c.range == ClockRange::Clamped ? "clamped" : c.range == ClockRange::LoopStop ? "loop" : "unbounded";
+            bgfx::dbgTextPrintf(0, 7, 0x0b, "Time: %s | x%g | %s | %s%s%s", simTime.toIso8601(1).c_str(), c.multiplier,
+                                c.shouldAnimate && c.multiplier != 0.0 ? "playing" : "paused", rangeName,
+                                trackedEntity.empty() ? "" : " | tracking ", trackedEntity.c_str());
+        }
+        // Help line from the bindings in effect (first binding of each action).
+        {
+            const ControlSettings& controls = input.settings();
+            const auto firstBinding         = [&](ControlAction action) {
+                const ActionControl& control = controls[action];
+                if (!controls.enabled || !control.enabled) {
+                    return std::string();
+                }
+                for (const InputBinding& binding : control.bindings) {
+                    if (binding.kind != InputBinding::Kind::None) {
+                        return toString(binding);
+                    }
+                }
+                return std::string();
+            };
+            std::string help;
+            const auto add = [&](ControlAction action, const char* label) {
+                const std::string key = firstBinding(action);
+                if (!key.empty()) {
+                    help += (help.empty() ? "" : " | ") + key + "=" + label;
+                }
+            };
+            add(ControlAction::Spin, "Spin");
+            add(ControlAction::Zoom, "Zoom");
+            add(ControlAction::Tilt, "Tilt");
+            add(ControlAction::Look, "Look");
+            add(ControlAction::FlyTo, "FlyTo");
+            add(ControlAction::ResetView, "Home");
+            add(ControlAction::Pick, "Pick");
+            add(ControlAction::SunAzimuthDecrease, "Sun");
+            add(ControlAction::ClockTogglePlay, "Play/Pause");
+            add(ControlAction::ClockFaster, "Faster");
+            add(ControlAction::ClockSlower, "Slower");
+            add(ControlAction::ClockReverse, "Reverse");
+            add(ControlAction::ToggleTracking, "Track");
+            add(ControlAction::SceneMode3D, "3D");
+            add(ControlAction::SceneMode2D, "2D");
+            add(ControlAction::SceneModeColumbus, "Columbus");
+            add(ControlAction::Quit, "Quit");
+            bgfx::dbgTextPrintf(0, 3, 0x08, "%s", help.c_str());
+
+            std::string toggles;
+            const auto addToggle = [&](ControlAction action, const char* label, bool on) {
+                const std::string key = firstBinding(action);
+                if (!key.empty()) {
+                    toggles += (toggles.empty() ? "" : " ") + key + "=" + label + ":" + (on ? "on" : "off");
+                }
+            };
+            addToggle(ControlAction::ToggleFullscreen, "Fullscreen", config.display.fullscreen);
+            addToggle(ControlAction::ToggleVsync, "VSync", config.display.vsync);
+            addToggle(ControlAction::ToggleDiskCache, "DiskCache", config.hardware.diskCache.enabled);
+            const std::string quality = firstBinding(ControlAction::QualityAuto);
+            if (!quality.empty()) {
+                toggles += (toggles.empty() ? "" : " ") + quality + "..=Quality(Auto,Low..Ultra)";
+            }
+            bgfx::dbgTextPrintf(0, 4, 0x08, "%s | %ux MSAA", toggles.c_str(), bgfxContext.getMsaaSamples());
+        }
     }
 
     // Data providers (Cesium ion, Google) require their attribution on screen.

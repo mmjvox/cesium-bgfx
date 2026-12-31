@@ -174,6 +174,10 @@ struct DisplaySettings {
     bool vsync = true;
     // Frame rate cap when vsync is off. 0 = unlimited.
     uint32_t maxFps = 0;
+
+    // The text overlay with the statistics, key help and picked entity. Off hides it; the data
+    // providers' attribution (Google, Cesium ion), which they require on screen, is still drawn.
+    bool hud = true;
 };
 
 // ---------------------------------------------------------------------------

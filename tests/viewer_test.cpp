@@ -93,6 +93,7 @@ void printUsage(const char* argv0) {
         "  --fullscreen                Fullscreen; without --width/--height uses native resolution\n"
         "  --monitor <index>           Monitor for fullscreen (default: primary)\n"
         "  --no-vsync                  Disable vsync\n"
+        "  --no-hud                    Hide the text overlay (the data credits stay)\n"
         "  --max-fps <n>               Frame cap when vsync is off\n"
         "Vector data (may be repeated; all are drawn together):\n"
         "  --geojson <file>            Load a GeoJSON file\n"
@@ -267,6 +268,10 @@ ParseResult parseArgs(int argc, char** argv, cesium_bgfx::GlobeViewerConfig& con
         }
         if (arg == "--no-adaptive") {
             quality.adaptive.enabled = false;
+            continue;
+        }
+        if (arg == "--no-hud") {
+            display.hud = false;
             continue;
         }
         if (arg == "--no-vsync") {
