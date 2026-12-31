@@ -75,6 +75,9 @@ else()
     set(SHADERC_COMMAND "$<TARGET_FILE:shaderc>")
     set(SHADERC_DEPENDS shaderc)
 endif()
+# Where the compiled shaders are found at run time. Defaults to the build tree; set it
+# when the binaries run elsewhere (e.g. a directory pushed to an Android device).
+set(CESIUM_BGFX_RUNTIME_SHADER_DIR "${SHADER_OUT_DIR}" CACHE PATH "Run-time directory of the compiled shaders")
 file(GLOB SHADER_HEADERS "${SHADER_SRC_DIR}/*.sh")
 function(compile_bgfx_shader_stage STAGE PROFILE_NAME PLATFORM PROFILE SRC_NAME OUT_NAME)
     set(OUT_DIR "${SHADER_OUT_DIR}/${PROFILE_NAME}")
@@ -243,7 +246,7 @@ function(cesium_bgfx_configure_library TARGET)
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     )
     target_compile_definitions(${TARGET} PRIVATE
-        CESIUM_BGFX_DEFAULT_SHADER_DIR="${SHADER_OUT_DIR}"
+        CESIUM_BGFX_DEFAULT_SHADER_DIR="${CESIUM_BGFX_RUNTIME_SHADER_DIR}"
     )
     # stb_truetype (label font atlas) and bgfx's built-in bitmap font.
     target_include_directories(${TARGET} PRIVATE
@@ -255,7 +258,12 @@ function(cesium_bgfx_configure_library TARGET)
         PUBLIC ${CESIUM_BGFX_PUBLIC_LIBS}
         PRIVATE ${CESIUM_BGFX_PRIVATE_LIBS}
     )
-    if(UNIX AND NOT APPLE)
+    # bgfx's GLES/Vulkan backends need the platform libraries on Android.
+    if(ANDROID)
+        target_link_libraries(${TARGET} PUBLIC EGL GLESv3 android log)
+    endif()
+    # Android's libc already provides pthread and dl (there is no libpthread).
+    if(UNIX AND NOT APPLE AND NOT ANDROID)
         target_link_libraries(${TARGET} PRIVATE pthread dl)
     endif()
     add_dependencies(${TARGET} compile_shaders)
