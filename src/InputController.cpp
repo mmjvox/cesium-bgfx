@@ -26,6 +26,10 @@ constexpr double kKeyZoomRate = 1.5;          // e-folds of distance per second
 constexpr double kVelocityBlend = 0.6;        // weight of the newest frame in the drag velocity
 constexpr int kTouchButton = -2;              // gestureButton of a one-finger drag
 constexpr double kTouchSlopPixels = 10.0;
+constexpr double kPinchDecidePixels = 8.0;    // finger movement that decides what a two-finger gesture is
+constexpr double kBothFingersPixels = 4.0;    // both fingers must move this far before the gesture is classified...
+constexpr double kOneFingerFarPixels = 48.0;  // ...unless one of them has moved this far
+constexpr double kTwistEnablePixels = 28.0;   // rotation (as arc length) needed to turn on twist during a pinch
 constexpr double kTapSeconds = 0.3;
 constexpr double kDoubleTapSeconds = 0.35;
 constexpr double kDoubleTapDistance = 30.0;
@@ -114,6 +118,16 @@ struct InputController::State {
     double pinchAngle = 0.0;
     double pinchX = 0.0;
     double pinchY = 0.0;
+    // A two-finger gesture is classified by its first movement so that a pinch does not also tilt or
+    // rotate the view (and a two-finger drag does not zoom): Undecided until the fingers have moved
+    // kPinchDecidePixels, then Pinch (zoom, plus twist once it is clearly deliberate) or Drag (tilt).
+    enum class TwoFingerMode { Undecided, Pinch, Drag };
+    TwoFingerMode twoFingerMode = TwoFingerMode::Undecided;
+    double accPinch = 0.0;  // pixels the fingers moved apart or together
+    double accTwist = 0.0;  // pixels of arc the fingers turned around their midpoint
+    double accDrag = 0.0;   // pixels the midpoint moved
+    bool twistOn = false;
+    double startAx = 0.0, startAy = 0.0, startBx = 0.0, startBy = 0.0; // the fingers when the gesture began
     std::optional<glm::dvec3> touchPivot;
     double lastTapTime = -1e9;
     double lastTapX = 0.0;
@@ -662,6 +676,13 @@ void InputController::onFingerDown(int64_t fingerId, double x, double y) {
         s.pinchY = (a.y + b.y) * 0.5;
         s.touchPivot = s.groundAt(s.pinchX, s.pinchY, s.camera.getGroundHeight());
         s.twoFingers = true;
+        s.twoFingerMode = State::TwoFingerMode::Undecided;
+        s.accPinch = s.accTwist = s.accDrag = 0.0;
+        s.twistOn = false;
+        s.startAx = a.x;
+        s.startAy = a.y;
+        s.startBx = b.x;
+        s.startBy = b.y;
     }
 }
 
@@ -707,17 +728,52 @@ void InputController::onFingerMove(int64_t fingerId, double x, double y) {
     s.x = cx;
     s.y = cy;
 
-    if (s.touchBound(ControlAction::Zoom, TouchGesture::Pinch) && distance > 1.0 && s.pinchDistance > 1.0) {
-        // Spreading the fingers brings the view closer.
-        const double factor = std::pow(s.pinchDistance / distance, s.settings.zoomSensitivity);
-        s.camera.zoom(s.settings.zoomToCursor ? s.touchPivot : std::nullopt, factor);
-    }
-    if (s.touchBound(ControlAction::Twist, TouchGesture::Twist)) {
-        // The scene turns with the fingers, so the camera turns the other way.
+    // Classify the gesture from the total movement since it began. The baselines (pinchDistance, ...)
+    // stay at the start while undecided, so nothing is lost once it is decided.
+    bool justDecided = false;
+    if (s.twoFingerMode == State::TwoFingerMode::Undecided) {
         const double turn = std::remainder(angle - s.pinchAngle, 2.0 * kPi);
-        s.camera.orbit(s.touchPivot, -turn, 0.0);
+        s.accPinch = std::abs(distance - s.pinchDistance);
+        s.accTwist = std::abs(turn) * 0.5 * distance;
+        s.accDrag = std::hypot(cx - s.pinchX, cy - s.pinchY);
+        if (std::max({s.accPinch, s.accTwist, s.accDrag}) < kPinchDecidePixels) {
+            return;
+        }
+        // Fingers arrive one event at a time. With only one finger moved, a twist and a drag look the
+        // same, so wait for both to move (or one to move far, which is a pinch).
+        const double movedA = std::hypot(a.x - s.startAx, a.y - s.startAy);
+        const double movedB = std::hypot(b.x - s.startBx, b.y - s.startBy);
+        if (std::min(movedA, movedB) < kBothFingersPixels && std::max(movedA, movedB) < kOneFingerFarPixels) {
+            return;
+        }
+        // Fingers are reported one at a time, so a drag looks half like a twist after the first finger
+        // has moved: a moving midpoint wins unless pinch or twist is clearly larger. A real pinch or
+        // twist keeps the midpoint nearly still.
+        s.twoFingerMode = s.accDrag >= 0.8 * std::max(s.accPinch, s.accTwist) ? State::TwoFingerMode::Drag
+                                                                                : State::TwoFingerMode::Pinch;
+        justDecided = true;
     }
-    if (s.touchBound(ControlAction::Tilt, TouchGesture::TwoFingerDrag)) {
+
+    if (s.twoFingerMode == State::TwoFingerMode::Pinch) {
+        if (s.touchBound(ControlAction::Zoom, TouchGesture::Pinch) && distance > 1.0 && s.pinchDistance > 1.0) {
+            // Spreading the fingers brings the view closer.
+            const double factor = std::pow(s.pinchDistance / distance, s.settings.zoomSensitivity);
+            s.camera.zoom(s.settings.zoomToCursor ? s.touchPivot : std::nullopt, factor);
+        }
+        // Rotation while pinching is usually an accident of the fingers: it only turns on once it
+        // is clearly deliberate, then stays on for the rest of the gesture.
+        const double turn = std::remainder(angle - s.pinchAngle, 2.0 * kPi);
+        if (!justDecided) {
+            s.accTwist += std::abs(turn) * 0.5 * distance;
+        }
+        if (!s.twistOn && s.accTwist > kTwistEnablePixels) {
+            s.twistOn = true;
+        }
+        if (s.twistOn && s.touchBound(ControlAction::Twist, TouchGesture::Twist)) {
+            // The scene turns with the fingers, so the camera turns the other way.
+            s.camera.orbit(s.touchPivot, -turn, 0.0);
+        }
+    } else if (s.touchBound(ControlAction::Tilt, TouchGesture::TwoFingerDrag)) {
         const double k = kTiltRadiansPerPixel * s.settings.tiltSensitivity;
         s.camera.orbit(s.touchPivot, 0.0, -(cy - s.pinchY) * k);
     }

@@ -535,6 +535,37 @@ void touchTests() {
         rig.input.onFingerUp(1);
         rig.input.onFingerUp(2);
     }
+    // A pinch whose fingers drift a little neither tilts nor turns the view: only the zoom applies.
+    {
+        Rig rig(0.0, -60.0, 10000.0);
+        const double pitch = rig.camera.getView().pitchDeg;
+        const double heading = rig.camera.getView().headingDeg;
+        rig.input.onFingerDown(1, 500.0, 400.0);
+        rig.input.onFingerDown(2, 600.0, 400.0);
+        // Spread 100 -> 200 px while the hand drifts down and the fingers rotate a few degrees.
+        rig.input.onFingerMove(2, 690.0, 415.0);
+        rig.input.onFingerMove(1, 495.0, 395.0);
+        rig.input.onFingerMove(2, 700.0, 420.0);
+        rig.input.onFingerMove(1, 490.0, 398.0);
+        check(rig.camera.getDistanceMeters() < 7000.0, "a drifting pinch still zooms");
+        check(near(rig.camera.getView().pitchDeg, pitch, 0.5), "a pinch does not tilt");
+        check(near(rig.camera.getView().headingDeg, heading, 0.5), "a pinch does not turn the view");
+        rig.input.onFingerUp(1);
+        rig.input.onFingerUp(2);
+    }
+    // A two-finger drag tilts without zooming, even though the fingers move one at a time.
+    {
+        Rig rig(0.0, -60.0, 10000.0);
+        rig.input.onFingerDown(1, 450.0, 400.0);
+        rig.input.onFingerDown(2, 550.0, 400.0);
+        for (int i = 1; i <= 6; ++i) {
+            rig.input.onFingerMove(1, 450.0, 400.0 - 10.0 * i);
+            rig.input.onFingerMove(2, 550.0, 400.0 - 10.0 * i);
+        }
+        check(near(rig.camera.getDistanceMeters(), 10000.0, 5.0), "a two-finger drag does not zoom");
+        rig.input.onFingerUp(1);
+        rig.input.onFingerUp(2);
+    }
     // Taps.
     {
         Rig rig;
