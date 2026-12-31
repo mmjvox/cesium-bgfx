@@ -510,6 +510,37 @@ if(CESIUM_BGFX_BUILD_TESTS)
         CesiumImage
         SDL3::SDL3
     )
+
+    # Control window of the desktop viewer: Dear ImGui drawn through SDL's software renderer into a
+    # second window (see tests/ViewerPanel.h). Fetched from GitHub like SDL3; turn it off for an
+    # offline configure. Not for Android, where the example app has its own native panel.
+    option(CESIUM_BGFX_VIEWER_PANEL "Give the desktop viewer a control window (needs Dear ImGui)" ON)
+    if(CESIUM_BGFX_VIEWER_PANEL AND NOT ANDROID)
+        FetchContent_Declare(
+            imgui
+            GIT_REPOSITORY https://github.com/ocornut/imgui.git
+            GIT_TAG        v1.91.9
+            GIT_SHALLOW    TRUE
+        )
+        FetchContent_MakeAvailable(imgui)
+        add_library(cesium_bgfx_imgui STATIC
+            ${imgui_SOURCE_DIR}/imgui.cpp
+            ${imgui_SOURCE_DIR}/imgui_draw.cpp
+            ${imgui_SOURCE_DIR}/imgui_tables.cpp
+            ${imgui_SOURCE_DIR}/imgui_widgets.cpp
+            ${imgui_SOURCE_DIR}/backends/imgui_impl_sdl3.cpp
+            ${imgui_SOURCE_DIR}/backends/imgui_impl_sdlrenderer3.cpp
+        )
+        target_include_directories(cesium_bgfx_imgui SYSTEM PUBLIC ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
+        target_link_libraries(cesium_bgfx_imgui PUBLIC SDL3::SDL3)
+        target_sources(cesium-bgfx-viewer PRIVATE tests/ViewerPanel.cpp)
+        target_link_libraries(cesium-bgfx-viewer PRIVATE cesium_bgfx_imgui)
+        target_compile_definitions(cesium-bgfx-viewer PRIVATE CESIUM_BGFX_VIEWER_PANEL=1)
+
+        add_executable(viewer-panel-test tests/viewer_panel_test.cpp tests/ViewerPanel.cpp)
+        target_link_libraries(viewer-panel-test PRIVATE ${CESIUM_BGFX_TEST_TARGET} CesiumCurl CesiumImage cesium_bgfx_imgui)
+        add_test(NAME viewer_panel COMMAND viewer-panel-test ${CMAKE_CURRENT_BINARY_DIR}/viewer_panel.bmp)
+    endif()
     add_executable(thread-safety-test tests/thread_safety_test.cpp)
     target_link_libraries(thread-safety-test PRIVATE ${CESIUM_BGFX_TEST_TARGET} CesiumCurl CesiumImage SDL3::SDL3)
 

@@ -9,6 +9,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <memory>
 
 class SdlWindow final : public cesium_bgfx::Window {
@@ -40,6 +41,12 @@ public:
         }
         return result;
     }
+
+    // Called for every SDL event before the window handles it; returning true consumes the event.
+    // Lets an application own a second window (the viewer's control panel) on the same event queue.
+    using EventHook = std::function<bool(const SDL_Event&)>;
+    void setEventHook(EventHook hook) { _eventHook = std::move(hook); }
+    SDL_WindowID windowId() const { return SDL_GetWindowID(_window); }
 
     ~SdlWindow() override {
         SDL_DestroyWindow(_window);
@@ -92,6 +99,9 @@ public:
         }
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
+            if (_eventHook && _eventHook(event)) {
+                continue;
+            }
             switch (event.type) {
                 case SDL_EVENT_QUIT:
                     _open = false;
@@ -287,4 +297,5 @@ private:
     SDL_Window* _window = nullptr;
     bool _open          = true;
     bool _cursorKnown   = false;
+    EventHook _eventHook;
 };

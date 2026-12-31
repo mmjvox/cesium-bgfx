@@ -2,6 +2,10 @@
 // GlobeViewerConfig and hands it to GlobeViewer.
 #include "SdlWindow.h"
 
+#ifdef CESIUM_BGFX_VIEWER_PANEL
+#include "ViewerPanel.h"
+#endif
+
 #ifdef __ANDROID__
 #include <SDL3/SDL_main.h>
 #include <dirent.h>
@@ -32,6 +36,7 @@ namespace {
 
 // Render without a window or display (needs --screenshot to see the result).
 bool gOffscreen = false;
+bool gNoPanel = false;
 // Test aid: after the scene has loaded, pan the camera by itself like a mouse drag and save frames
 // into this directory (works with a real window too, unlike --screenshot which stops at the first one).
 std::string gDragTestDir;
@@ -110,6 +115,7 @@ void printUsage(const char* argv0) {
         "  Click an object with the pick button to print its id and properties.\n"
         "Other:\n"
         "  --allow-holes               Refine faster, but let holes show while finer tiles load (default: coarser tiles stay until all children are ready)\n"
+        "  --no-panel                  Do not open the control window (token, quality, scene, camera, clock; F10 hides it)\n"
         "  --offscreen                 Render without a window or display (Vulkan / Metal / Direct3D); use with --screenshot\n"
         "  --screenshot <file.png>     Save a PNG once visible tiles finish loading, then exit\n"
         "  --screenshot-timeout <sec>  Capture anyway after this long (default: 150)\n"
@@ -265,6 +271,10 @@ ParseResult parseArgs(int argc, char** argv, cesium_bgfx::GlobeViewerConfig& con
         }
         if (arg == "--no-vsync") {
             display.vsync = false;
+            continue;
+        }
+        if (arg == "--no-panel") {
+            gNoPanel = true;
             continue;
         }
         if (arg == "--offscreen") {
@@ -890,6 +900,7 @@ int main(int argc, char** argv) {
     }
 
     std::shared_ptr<cesium_bgfx::Window> window;
+    std::shared_ptr<SdlWindow> sdlWindow;
     if (gOffscreen) {
         if (config.screenshot.path.empty()) {
             std::fprintf(stderr, "--offscreen draws nothing to look at: add --screenshot <file.png>\n");
@@ -897,7 +908,8 @@ int main(int argc, char** argv) {
         }
         window = std::make_shared<cesium_bgfx::OffscreenWindow>(config.display.width, config.display.height);
     } else {
-        window = SdlWindow::create(config.display);
+        sdlWindow = SdlWindow::create(config.display);
+        window = sdlWindow;
     }
     if (!window) {
         return 1;
@@ -909,5 +921,24 @@ int main(int argc, char** argv) {
     if (!gDragTestDir.empty()) {
         return runDragTest(viewer, gDragTestDir);
     }
+#if defined(CESIUM_BGFX_VIEWER_PANEL) && !defined(__ANDROID__)
+    // The control window (token, quality, scene, camera, clock). Not for screenshots or headless runs.
+    if (sdlWindow && !gNoPanel && config.screenshot.path.empty()) {
+        if (auto panel = ViewerPanel::create(viewer, sdlWindow->windowId(), config.source.ionAccessToken,
+                                             config.source.ionAssetId)) {
+            sdlWindow->setEventHook([p = panel.get()](const SDL_Event& event) { return p->handleEvent(event); });
+            if (!viewer.initialize()) {
+                sdlWindow->setEventHook(nullptr);
+                return 1;
+            }
+            while (viewer.renderFrame()) {
+                panel->frame();
+            }
+            viewer.shutdown();
+            sdlWindow->setEventHook(nullptr);
+            return 0;
+        }
+    }
+#endif
     return viewer.run();
 }

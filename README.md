@@ -234,6 +234,15 @@ viewer.setPickCallback([](const cesium_bgfx::PickResult& pick) {
 - **CZML**: see [Time-dynamic simulation](#time-dynamic-simulation-4d) for the
   clock, sampled positions, orientation, availability and paths.
 
+The desktop viewer opens a small **control window** beside the globe (the same panel as the
+[Android example](examples/android)): paste a Cesium ion token and **Load** it (live, no restart; **Remember
+token** keeps it in a file only you can read, `~/.config/cesium-bgfx/viewer-token.txt`), pick the quality
+preset and scene mode (3D / 2D / Columbus), go to a longitude / latitude, move the camera and sun, and run
+the clock. F10 in the viewer window shows or hides it, `--no-panel` leaves it out, and it never opens for
+`--screenshot` or `--offscreen` runs. It is Dear ImGui drawn with SDL's software renderer in a second window,
+so it does not touch the viewer's graphics context. It is fetched with CMake (`FetchContent`) when the viewer is
+built; configure with `-DCESIUM_BGFX_VIEWER_PANEL=OFF` to build without it (for example offline).
+
 Try it with the viewer (`tests/data` has one sample of each format):
 
 ```sh
