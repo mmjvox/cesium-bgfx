@@ -497,7 +497,13 @@ if(CESIUM_BGFX_BUILD_TESTS)
 
     # Interactive viewer used to exercise the library end to end. It needs a
     # window, a GPU and (by default) network access, so it is not run by ctest.
-    add_executable(cesium-bgfx-viewer tests/viewer_test.cpp)
+    if(ANDROID)
+        # SDL's Android activity loads libmain.so and calls its SDL_main.
+        add_library(cesium-bgfx-viewer SHARED tests/viewer_test.cpp)
+        set_target_properties(cesium-bgfx-viewer PROPERTIES OUTPUT_NAME main)
+    else()
+        add_executable(cesium-bgfx-viewer tests/viewer_test.cpp)
+    endif()
     target_link_libraries(cesium-bgfx-viewer PRIVATE
         ${CESIUM_BGFX_TEST_TARGET}
         CesiumCurl

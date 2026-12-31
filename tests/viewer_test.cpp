@@ -2,6 +2,12 @@
 // GlobeViewerConfig and hands it to GlobeViewer.
 #include "SdlWindow.h"
 
+#ifdef __ANDROID__
+#include <SDL3/SDL_main.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#endif
+
 #include <cesium_bgfx/OffscreenWindow.h>
 
 #include <cesium_bgfx/GlobeViewer.h>
@@ -737,7 +743,137 @@ int runDragTest(cesium_bgfx::GlobeViewer& viewer, const std::string& dir) {
     return 0;
 }
 
+#ifdef __ANDROID__
+namespace {
+
+void makeDirs(const std::string& path) {
+    for (size_t i = 1; i < path.size(); ++i) {
+        if (path[i] == '/') {
+            ::mkdir(path.substr(0, i).c_str(), 0755);
+        }
+    }
+    ::mkdir(path.c_str(), 0755);
+}
+
+// Unpacks the files listed in assets/manifest.txt (shaders and sample data) into the app's
+// private storage, since bgfx and the loaders read plain files.
+void unpackAssets(const std::string& dest) {
+    size_t size = 0;
+    char* manifest = static_cast<char*>(SDL_LoadFile("manifest.txt", &size));
+    if (!manifest) {
+        std::fprintf(stderr, "manifest.txt missing from the APK assets\n");
+        return;
+    }
+    std::string text(manifest, size);
+    SDL_free(manifest);
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t end = text.find('\n', pos);
+        if (end == std::string::npos) {
+            end = text.size();
+        }
+        const std::string name = text.substr(pos, end - pos);
+        pos = end + 1;
+        if (name.empty()) {
+            continue;
+        }
+        size_t fileSize = 0;
+        void* data = SDL_LoadFile(name.c_str(), &fileSize);
+        if (!data) {
+            std::fprintf(stderr, "asset missing: %s\n", name.c_str());
+            continue;
+        }
+        const std::string out = dest + "/" + name;
+        makeDirs(out.substr(0, out.rfind('/')));
+        if (FILE* f = std::fopen(out.c_str(), "wb")) {
+            std::fwrite(data, 1, fileSize, f);
+            std::fclose(f);
+        }
+        SDL_free(data);
+    }
+}
+
+// There is no command line on Android: options come from args.txt in the app's external
+// files directory (adb push it there), else a default. "@DATA@" expands to the unpacked
+// sample data directory.
+std::vector<std::string> androidArgs() {
+    const std::string root = SDL_GetAndroidInternalStoragePath();
+    // stdout/stderr go nowhere on Android: keep them in a file (adb pull) to see what the viewer says.
+    if (const char* ext = SDL_GetAndroidExternalStoragePath()) {
+        const std::string log = std::string(ext) + "/viewer.log";
+        std::freopen(log.c_str(), "w", stdout);
+        std::freopen(log.c_str(), "a", stderr);
+        std::setvbuf(stdout, nullptr, _IOLBF, 0);
+        std::setvbuf(stderr, nullptr, _IOLBF, 0);
+    }
+    unpackAssets(root);
+    setenv("CESIUM_BGFX_SHADER_DIR", (root + "/shaders").c_str(), 1);
+
+    // curl needs one PEM file; Android keeps one file per CA in a hashed directory.
+    const std::string caFile = root + "/cacert.pem";
+    if (FILE* out = std::fopen(caFile.c_str(), "wb")) {
+        for (const char* dir : {"/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts"}) {
+            if (DIR* d = ::opendir(dir)) {
+                while (const dirent* e = ::readdir(d)) {
+                    if (e->d_name[0] == '.') {
+                        continue;
+                    }
+                    if (std::ifstream in(std::string(dir) + "/" + e->d_name, std::ios::binary); in) {
+                        const std::string pem((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                        std::fwrite(pem.data(), 1, pem.size(), out);
+                        std::fputc('\n', out);
+                    }
+                }
+                ::closedir(d);
+                break;
+            }
+        }
+        std::fclose(out);
+        setenv("CESIUM_BGFX_CA_FILE", caFile.c_str(), 1);
+    }
+
+    std::string text = "--imagery-osm --quality auto";
+    if (const char* ext = SDL_GetAndroidExternalStoragePath()) {
+        if (std::ifstream in(std::string(ext) + "/args.txt"); in) {
+            text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+    }
+    std::vector<std::string> args{"cesium-bgfx-viewer"};
+    std::string cur;
+    auto flush = [&] {
+        if (!cur.empty()) {
+            for (size_t at; (at = cur.find("@DATA@")) != std::string::npos;) {
+                cur.replace(at, 6, root + "/tests/data");
+            }
+            args.push_back(cur);
+            cur.clear();
+        }
+    };
+    for (char c : text) {
+        if (std::isspace(static_cast<unsigned char>(c))) {
+            flush();
+        } else {
+            cur += c;
+        }
+    }
+    flush();
+    return args;
+}
+
+} // namespace
+#endif
+
 int main(int argc, char** argv) {
+#ifdef __ANDROID__
+    std::vector<std::string> androidArgStrings = androidArgs();
+    std::vector<char*> androidArgv;
+    for (auto& a : androidArgStrings) {
+        androidArgv.push_back(a.data());
+    }
+    androidArgv.push_back(nullptr);
+    argc = static_cast<int>(androidArgStrings.size());
+    argv = androidArgv.data();
+#endif
     cesium_bgfx::GlobeViewerConfig config;
     config.handleQuitSignals = true;
 

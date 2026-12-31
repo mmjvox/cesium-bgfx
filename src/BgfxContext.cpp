@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <cesium_bgfx/BgfxContext.h>
 
 #include <cesium_bgfx/Window.h>
@@ -123,7 +124,13 @@ bool supportsFloatDepth() {
 
 bgfx::FrameBufferHandle outputFrameBuffer() noexcept { return gOutput; }
 
-BgfxContext::BgfxContext() : _shaderDirectory(CESIUM_BGFX_DEFAULT_SHADER_DIR) {}
+BgfxContext::BgfxContext() : _shaderDirectory(CESIUM_BGFX_DEFAULT_SHADER_DIR) {
+    // CESIUM_BGFX_SHADER_DIR overrides the compiled-in directory (e.g. an Android app
+    // that unpacks its shaders from the APK at start-up).
+    if (const char* dir = std::getenv("CESIUM_BGFX_SHADER_DIR"); dir && *dir) {
+        _shaderDirectory = dir;
+    }
+}
 
 BgfxContext::~BgfxContext() {
     shutdown();

@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <Cesium3DTilesSelection/Tile.h>
 #include <Cesium3DTilesSelection/Tileset.h>
 #include <Cesium3DTilesSelection/TilesetExternals.h>
@@ -364,6 +365,10 @@ std::shared_ptr<CesiumAsync::IAssetAccessor> GlobeViewer::Impl::makeAssetAccesso
             curlOptions.certificateFile = caPath;
             break;
         }
+    }
+    // An explicit CA bundle (e.g. one an Android app assembles from the system store).
+    if (const char* caFile = std::getenv("CESIUM_BGFX_CA_FILE"); caFile && *caFile) {
+        curlOptions.certificateFile = caFile;
     }
     std::shared_ptr<CesiumAsync::IAssetAccessor> accessor =
         std::make_shared<CesiumCurl::CurlAssetAccessor>(curlOptions);

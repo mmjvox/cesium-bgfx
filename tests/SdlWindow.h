@@ -53,6 +53,8 @@ public:
         handle.window = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
 #elif defined(SDL_PLATFORM_MACOS)
         handle.window = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr);
+#elif defined(SDL_PLATFORM_ANDROID)
+        handle.window = SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr);
 #else
         const char* driver = SDL_GetCurrentVideoDriver();
         if (driver && SDL_strcmp(driver, "wayland") == 0) {
