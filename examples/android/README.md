@@ -8,8 +8,8 @@ with **Vulkan** on arm64-v8a, Android 12 (API 31) or newer.
 build.sh                   cross-compiles libmain.so (+ libSDL3.so) with the NDK
 make_apk.sh                packs libs, shaders, sample data and the Java activity into a signed APK
 AndroidManifest.xml        INTERNET permission, fullscreen SDL activity
-java/.../MainActivity.java SDLActivity that renders at a fraction of the screen resolution
-args.example.txt           example run-time options
+java/.../MainActivity.java SDLActivity plus the control panel (token, quality, resolution, camera, scene, clock)
+args.example.txt           run-time options for use without the panel (adb)
 ```
 
 ## Requirements
@@ -38,20 +38,31 @@ and `NATIVE_SRC` (an existing cesium-native checkout, for when the fetch fails).
 
 ## Run
 
-The viewer streams Google Photorealistic 3D Tiles from Cesium ion, so it needs an access token. There
-is no command line on Android: the options come from `args.txt` in the app's external files directory.
-Use your own token and keep it out of the repository.
+Open the app. The viewer streams Google Photorealistic 3D Tiles from Cesium ion, so it needs an access
+token. Tap the round **☰** button (top right) to open the panel:
 
-```sh
-D=/sdcard/Android/data/org.cesium.bgfx.viewer/files
-adb shell mkdir -p $D
-adb shell "echo '--renderer vk --ion-token YOUR_TOKEN --quality low --msaa 1' > $D/args.txt"
-adb shell am start -n org.cesium.bgfx.viewer/.MainActivity
-```
+- **Cesium ion access token**: paste it (or use **Paste** to take it from the clipboard), then tap **Load**.
+  The token is kept in the app's private storage; **Remove token** deletes it. **Show token** unmasks the field.
+  The panel opens on its own on the first run.
+- **Load** saves the settings and restarts the viewer, because the native viewer reads its options once at
+  start-up. It writes them to the app's `files/args.txt`.
+- **Cesium ion asset ID** (optional): another tileset instead of Google Photorealistic 3D Tiles.
+- **Extra viewer options** (optional): any viewer option, e.g. `--lon 2.29 --lat 48.86 --sse 24`
+  (`cesium-bgfx-viewer --help` lists them). `--czml @DATA@/satellite.czml` loads the bundled sample data.
+- **Quality**: Auto / Low / Medium / High / Ultra, applied immediately and remembered for the next Load.
+- **Resolution**: the viewer renders at a fraction of the screen size, which the system scales up. This is the
+  main lever for the frame rate on a phone (see Notes). Applied immediately and remembered.
+- **Camera** (Home, Zoom +/−, Track), **Scene** (3D, 2D, Columbus), **Sun** (azimuth, elevation) and **Clock**
+  (Play/Pause, Slower, Faster, Reverse): these send the viewer's keyboard shortcuts. Zoom and sun buttons
+  act while held.
 
-Any viewer option works in `args.txt` (`--help` lists them). `@DATA@` expands to the bundled sample data
-(`--czml @DATA@/satellite.czml`). The app writes its output to `$D/viewer.log`; read it with
-`adb shell cat $D/viewer.log`. Press `R` (or use the touch gestures) to reset the camera.
+Touch gestures work on the globe itself: drag to spin, pinch to zoom, tap to pick.
+
+The app writes its output to `files/viewer.log` in its external files directory, readable with
+`adb shell cat /sdcard/Android/data/org.cesium.bgfx.viewer/files/viewer.log`.
+
+Without the panel (scripts, CI) put the options in `/sdcard/Android/data/org.cesium.bgfx.viewer/files/args.txt`
+(see `args.example.txt`). The panel's own `args.txt` takes precedence once you have used **Load**.
 
 ## Notes
 
@@ -59,7 +70,7 @@ Any viewer option works in `args.txt` (`--help` lists them). `@DATA@` expands to
 - **Do not combine `--imagery-osm` with the Google tiles**: the draped map layer hides them behind a flat colour.
 - **Speed.** At full resolution the Adreno GPU used for testing was fill-rate bound (about 12 fps at 2400x1006).
   `MainActivity` renders at half resolution by default (about 50 fps) and the system scales it up. Change it
-  with `echo 0.75 > $D/scale.txt` (`1` = full resolution), then restart the app.
+  with the **Resolution** slider (100% = full resolution).
 - **HTTPS.** The bundled curl has no CA store on Android: the app builds a PEM bundle from the system
   certificates at start-up and passes it through `CESIUM_BGFX_CA_FILE`. Likewise the shaders are unpacked from
   the APK to the app's private storage and found through `CESIUM_BGFX_SHADER_DIR`.

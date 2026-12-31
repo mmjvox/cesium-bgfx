@@ -793,8 +793,7 @@ void unpackAssets(const std::string& dest) {
     }
 }
 
-// There is no command line on Android: options come from args.txt in the app's external
-// files directory (adb push it there), else a default. "@DATA@" expands to the unpacked
+// There is no command line on Android: options come from args.txt (see androidArgs below). "@DATA@" expands to the unpacked
 // sample data directory.
 std::vector<std::string> androidArgs() {
     const std::string root = SDL_GetAndroidInternalStoragePath();
@@ -832,10 +831,17 @@ std::vector<std::string> androidArgs() {
         setenv("CESIUM_BGFX_CA_FILE", caFile.c_str(), 1);
     }
 
-    std::string text = "--imagery-osm --quality auto";
+    // Options: the app's own args.txt (written by the in-app panel) wins, then the one in the
+    // external files directory (adb push), else a default.
+    std::string text = "--renderer vk --quality low --msaa 1";
+    std::vector<std::string> candidates{root + "/args.txt"};
     if (const char* ext = SDL_GetAndroidExternalStoragePath()) {
-        if (std::ifstream in(std::string(ext) + "/args.txt"); in) {
+        candidates.push_back(std::string(ext) + "/args.txt");
+    }
+    for (const std::string& path : candidates) {
+        if (std::ifstream in(path); in) {
             text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+            break;
         }
     }
     std::vector<std::string> args{"cesium-bgfx-viewer"};
