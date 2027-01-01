@@ -8,6 +8,8 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <set>
 
 static int failures = 0;
@@ -24,6 +26,11 @@ int main(int argc, char** argv) {
         std::printf("SDL_Init failed: %s\n", SDL_GetError());
         return 1;
     }
+    // Keep the test away from the user's own saved panel state.
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "cesium_bgfx_panel_test";
+    std::filesystem::remove_all(dir);
+    SDL_setenv_unsafe("XDG_CONFIG_HOME", dir.string().c_str(), 1);
+
     cesium_bgfx::GlobeViewerConfig config;
     auto window = std::make_shared<cesium_bgfx::OffscreenWindow>(64, 64);
     cesium_bgfx::GlobeViewer viewer(config, window); // not initialized: the panel only needs the object
@@ -56,6 +63,23 @@ int main(int argc, char** argv) {
         SDL_DestroySurface(image);
     }
 
+    // The panel writes its state when it is drawn...
+    const std::filesystem::path conf = dir / "cesium-bgfx" / "viewer-panel.conf";
+    check(std::filesystem::exists(conf), "the panel state is saved when the panel is drawn");
+
+    // ...and the next start gets it back.
+    {
+        std::ofstream out(conf, std::ios::trunc);
+        out << "quality=3\nsceneMode=2\nhud=0\n";
+    }
+    cesium_bgfx::GlobeViewerConfig restored;
+    ViewerPanel::applySavedSettings(restored);
+    check(restored.scene.mode == cesium_bgfx::SceneMode::ColumbusView, "the scene mode is restored");
+    check(!restored.display.hud, "the HUD setting is restored");
+    cesium_bgfx::GlobeViewerConfig high;
+    high.applyQualityPreset(cesium_bgfx::QualityPreset::High);
+    check(restored.quality.msaaSamples == high.quality.msaaSamples, "the quality preset is restored");
+
     // Events of other windows are not the panel's.
     SDL_Event other{};
     other.type = SDL_EVENT_MOUSE_MOTION;
@@ -63,6 +87,7 @@ int main(int argc, char** argv) {
     check(!panel->handleEvent(other), "events for other windows are left alone");
 
     panel.reset();
+    std::filesystem::remove_all(dir);
     SDL_Quit();
     if (failures == 0) {
         std::printf("viewer panel test passed\n");

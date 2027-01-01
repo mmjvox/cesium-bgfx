@@ -897,6 +897,12 @@ int main(int argc, char** argv) {
 #endif
     cesium_bgfx::GlobeViewerConfig config;
     config.handleQuitSignals = true;
+#if defined(CESIUM_BGFX_VIEWER_PANEL) && !defined(__ANDROID__)
+    // Started without options: come back the way the control window was left (quality, scene mode, HUD).
+    if (argc <= 1) {
+        ViewerPanel::applySavedSettings(config);
+    }
+#endif
 
     VectorArgs vectorArgs;
     const ParseResult parsed = parseArgs(argc, argv, config, vectorArgs);

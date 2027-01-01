@@ -11,6 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <vector>
 
 namespace {
@@ -70,6 +71,52 @@ void forgetToken() {
     }
 }
 
+
+// The rest of the panel state (everything but the token) is a small key=value file next to the token file.
+std::filesystem::path settingsFile() {
+    std::filesystem::path token = tokenFile();
+    return token.empty() ? token : token.parent_path() / "viewer-panel.conf";
+}
+
+std::map<std::string, std::string> loadSettings() {
+    std::map<std::string, std::string> values;
+    const std::filesystem::path path = settingsFile();
+    if (path.empty()) {
+        return values;
+    }
+    std::ifstream in(path);
+    std::string line;
+    while (std::getline(in, line)) {
+        const size_t eq = line.find('=');
+        if (eq != std::string::npos) {
+            values[line.substr(0, eq)] = line.substr(eq + 1);
+        }
+    }
+    return values;
+}
+
+void storeSettings(const std::map<std::string, std::string>& values) {
+    const std::filesystem::path path = settingsFile();
+    if (path.empty()) {
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    std::ofstream out(path, std::ios::trunc);
+    for (const auto& [key, value] : values) {
+        out << key << '=' << value << '\n';
+    }
+}
+
+int toInt(const std::map<std::string, std::string>& m, const char* key, int fallback) {
+    const auto it = m.find(key);
+    return it == m.end() ? fallback : std::atoi(it->second.c_str());
+}
+double toDouble(const std::map<std::string, std::string>& m, const char* key, double fallback) {
+    const auto it = m.find(key);
+    return it == m.end() ? fallback : std::atof(it->second.c_str());
+}
+
 SDL_WindowID windowOf(const SDL_Event& e) {
     switch (e.type) {
         case SDL_EVENT_KEY_DOWN:
@@ -109,7 +156,7 @@ struct ViewerPanel::Impl {
     char token[2048] = {};
     char asset[32] = {};
     bool showToken = false;
-    bool remember = false;
+    bool remember = true; // the token is kept by default; untick to keep it out of the config folder
     bool hud = true;
     int quality = -1; // index into kQualities; -1 = as started
     int sceneMode = 0;
@@ -117,6 +164,7 @@ struct ViewerPanel::Impl {
     float lat = 37.7749F;
     float rangeKm = 5.0F;
     std::string status;
+    std::string savedState;
     std::vector<SDL_Keycode> pendingKeyUps;
 
     explicit Impl(cesium_bgfx::GlobeViewer& v, SDL_WindowID mainId) : viewer(v), mainWindowId(mainId) {}
@@ -162,6 +210,20 @@ struct ViewerPanel::Impl {
         if (ImGui::IsItemDeactivated()) {
             sendKey(key, false);
         }
+    }
+
+    void saveState() {
+        std::map<std::string, std::string> v;
+        v["quality"] = std::to_string(quality);
+        v["sceneMode"] = std::to_string(sceneMode);
+        v["hud"] = hud ? "1" : "0";
+        v["lon"] = std::to_string(lon);
+        v["lat"] = std::to_string(lat);
+        v["rangeKm"] = std::to_string(rangeKm);
+        v["asset"] = asset;
+        v["showToken"] = showToken ? "1" : "0";
+        v["remember"] = remember ? "1" : "0";
+        storeSettings(v);
     }
 
     void load() {
@@ -236,7 +298,9 @@ struct ViewerPanel::Impl {
         }
         ImGui::Checkbox("Show token", &showToken);
         ImGui::SameLine();
-        ImGui::Checkbox("Remember token", &remember);
+        if (ImGui::Checkbox("Remember token", &remember) && !remember) {
+            forgetToken();
+        }
         if (ImGui::IsItemHovered()) {
             ImGui::SetTooltip("Stores the token in a file only you can read (~/.config/cesium-bgfx).");
         }
@@ -328,8 +392,46 @@ struct ViewerPanel::Impl {
         ImGui::Spacing();
         ImGui::TextDisabled("F10 in the viewer window shows or hides this panel.");
         ImGui::End();
+
+        // Remember the panel as it is now (only rewritten when something changed).
+        const std::string now = std::to_string(quality) + "|" + std::to_string(sceneMode) + "|" + (hud ? "1" : "0") +
+                                "|" + std::to_string(lon) + "|" + std::to_string(lat) + "|" + std::to_string(rangeKm) +
+                                "|" + asset + "|" + (showToken ? "1" : "0") + (remember ? "r" : "-");
+        if (now != savedState) {
+            savedState = now;
+            saveState();
+        }
     }
 };
+
+void ViewerPanel::applySavedSettings(cesium_bgfx::GlobeViewerConfig& config) {
+    const auto v = loadSettings();
+    if (v.empty()) {
+        return;
+    }
+    static const cesium_bgfx::QualityPreset kPresets[] = {
+        cesium_bgfx::QualityPreset::Auto, cesium_bgfx::QualityPreset::Low, cesium_bgfx::QualityPreset::Medium,
+        cesium_bgfx::QualityPreset::High, cesium_bgfx::QualityPreset::Ultra};
+    static const cesium_bgfx::SceneMode kModes[] = {cesium_bgfx::SceneMode::Scene3D, cesium_bgfx::SceneMode::Scene2D,
+                                                     cesium_bgfx::SceneMode::ColumbusView};
+    const int quality = toInt(v, "quality", -1);
+    if (quality >= 0 && quality < 5) {
+        config.applyQualityPreset(kPresets[quality]);
+    }
+    const int mode = toInt(v, "sceneMode", 0);
+    if (mode >= 0 && mode < 3) {
+        config.scene.mode = kModes[mode];
+    }
+    config.display.hud = toInt(v, "hud", 1) != 0;
+
+    // The saved token and asset load straight away, so the globe comes back without pressing Load.
+    if (config.source.ionAccessToken.empty() && config.source.tilesetUrl.empty() && toInt(v, "remember", 1) != 0) {
+        config.source.ionAccessToken = loadSavedToken();
+        if (const int64_t id = toInt(v, "asset", 0); id > 0) {
+            config.source.ionAssetId = id;
+        }
+    }
+}
 
 ViewerPanel::ViewerPanel(std::unique_ptr<Impl> impl) : _impl(std::move(impl)) {}
 
@@ -375,13 +477,27 @@ std::unique_ptr<ViewerPanel> ViewerPanel::create(cesium_bgfx::GlobeViewer& viewe
     std::string initial = token;
     if (initial.empty()) {
         initial = loadSavedToken();
-        s.remember = !initial.empty();
     }
     std::snprintf(s.token, sizeof(s.token), "%s", initial.c_str());
     if (assetId > 0 && assetId != kGoogleTilesAssetId) {
         std::snprintf(s.asset, sizeof(s.asset), "%lld", static_cast<long long>(assetId));
     }
     s.hud = viewer.config().display.hud;
+    {
+        const auto v = loadSettings();
+        s.quality = toInt(v, "quality", -1);
+        s.sceneMode = toInt(v, "sceneMode", 0);
+        s.lon = static_cast<float>(toDouble(v, "lon", s.lon));
+        s.lat = static_cast<float>(toDouble(v, "lat", s.lat));
+        s.rangeKm = static_cast<float>(toDouble(v, "rangeKm", s.rangeKm));
+        s.showToken = toInt(v, "showToken", 0) != 0;
+        s.remember = toInt(v, "remember", 1) != 0;
+        if (s.asset[0] == '\0') {
+            if (const auto it = v.find("asset"); it != v.end()) {
+                std::snprintf(s.asset, sizeof(s.asset), "%s", it->second.c_str());
+            }
+        }
+    }
     s.status = initial.empty() ? "Paste your Cesium ion token and click Load." : "Token ready. Click Load to (re)load.";
     return std::unique_ptr<ViewerPanel>(new ViewerPanel(std::move(impl)));
 }

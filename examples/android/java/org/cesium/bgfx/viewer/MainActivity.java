@@ -126,29 +126,39 @@ public class MainActivity extends SDLActivity {
 
     // ---------------------------------------------------------------- load / restart
 
-    private void load() {
-        String token = tokenField.getText().toString().trim();
-        if (token.isEmpty()) {
-            status.setText("Paste a Cesium ion access token first.");
+    // Everything the panel controls is remembered: the text fields, the HUD switch, quality, resolution and
+    // the scene mode are saved as they change, and args.txt (what the viewer starts with) is kept in step,
+    // so the next start comes back the way the app was left.
+    private void saveSettings() {
+        if (assetField == null) {
             return;
         }
-        String asset = assetField.getText().toString().trim();
-        String extra = extraField.getText().toString().trim();
         prefs.edit()
-                .putString("token", token)
-                .putString("asset", asset)
-                .putString("extra", extra)
+                .putString("asset", assetField.getText().toString().trim())
+                .putString("extra", extraField.getText().toString().trim())
+                .putBoolean("hideHud", hideHud.isChecked())
                 .putFloat("scale", scale)
                 .putInt("quality", quality)
-                .putBoolean("hideHud", hideHud.isChecked())
-                .commit(); // synchronous: the process is killed right after
+                .commit(); // synchronous: the process may be killed right after
+    }
 
+    private static final String[] MODE_ARGS = {"3d", "2d", "columbus"};
+
+    /** Writes the options the viewer starts with from the saved settings. False (with a message) on failure. */
+    private boolean writeArgs() {
+        String token = prefs.getString("token", "");
+        if (token.isEmpty()) {
+            return true; // nothing to load yet
+        }
+        String asset = prefs.getString("asset", "");
+        String extra = prefs.getString("extra", "");
         StringBuilder args = new StringBuilder("--renderer vk --msaa 1 --quality ")
-                .append(QUALITY_NAMES[quality].toLowerCase()).append(" --ion-token ").append(token);
+                .append(QUALITY_NAMES[prefs.getInt("quality", 1)].toLowerCase()).append(" --mode ")
+                .append(MODE_ARGS[prefs.getInt("mode", 0)]).append(" --ion-token ").append(token);
         if (!asset.isEmpty()) {
             args.append(" --ion-asset ").append(asset);
         }
-        if (hideHud.isChecked()) {
+        if (prefs.getBoolean("hideHud", false)) {
             args.append(" --no-hud");
         }
         if (!extra.isEmpty()) {
@@ -158,6 +168,35 @@ public class MainActivity extends SDLActivity {
             out.write(args.toString().getBytes(StandardCharsets.UTF_8));
         } catch (Exception e) {
             status.setText("Could not save the options: " + e.getMessage());
+            return false;
+        }
+        return true;
+    }
+
+    private Button modeButton(String label, int key, int mode) {
+        Button b = button(label);
+        b.setOnClickListener(v -> {
+            prefs.edit().putInt("mode", mode).commit();
+            writeArgs();
+            tap(key);
+        });
+        return b;
+    }
+
+    private void remember() {
+        saveSettings();
+        writeArgs();
+    }
+
+    private void load() {
+        String token = tokenField.getText().toString().trim();
+        if (token.isEmpty()) {
+            status.setText("Paste a Cesium ion access token first.");
+            return;
+        }
+        prefs.edit().putString("token", token).commit();
+        saveSettings();
+        if (!writeArgs()) {
             return;
         }
         status.setText("Loading...");
@@ -329,26 +368,37 @@ public class MainActivity extends SDLActivity {
         content.addView(label("Cesium ion asset ID (empty = Google Photorealistic 3D Tiles)"));
         assetField = field("2275207", prefs.getString("asset", ""), false);
         assetField.setInputType(InputType.TYPE_CLASS_NUMBER);
+        assetField.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence c, int a, int b, int d) {}
+            public void onTextChanged(CharSequence c, int a, int b, int d) {}
+            public void afterTextChanged(android.text.Editable e) { remember(); }
+        });
         content.addView(assetField);
         content.addView(label("Extra viewer options (e.g. --lon 2.29 --lat 48.86 --sse 24)"));
         extraField = field("--help lists all options", prefs.getString("extra", ""), true);
+        extraField.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence c, int a, int b, int d) {}
+            public void onTextChanged(CharSequence c, int a, int b, int d) {}
+            public void afterTextChanged(android.text.Editable e) { remember(); }
+        });
         content.addView(extraField);
         hideHud = new CheckBox(this);
-        hideHud.setText("Hide the HUD text (applies on Load; data credits stay)");
+        hideHud.setText("Hide the HUD text (applies at the next start; data credits stay)");
         hideHud.setTextColor(Color.LTGRAY);
         hideHud.setTextSize(12);
         hideHud.setChecked(prefs.getBoolean("hideHud", false));
+        hideHud.setOnCheckedChangeListener((v, checked) -> remember());
         content.addView(hideHud);
 
         // Quality.
-        content.addView(label("Quality (now; Load keeps it for next time)"));
+        content.addView(label("Quality (applied now and remembered)"));
         Button[] q = new Button[QUALITY_NAMES.length];
         for (int i = 0; i < q.length; i++) {
             final int idx = i;
             q[i] = button(QUALITY_NAMES[i]);
             q[i].setOnClickListener(v -> {
                 quality = idx;
-                prefs.edit().putInt("quality", quality).apply();
+                remember();
                 tap(QUALITY_KEYS[idx]);
                 status.setText("Quality: " + QUALITY_NAMES[idx]);
             });
@@ -377,7 +427,7 @@ public class MainActivity extends SDLActivity {
 
             @Override
             public void onStopTrackingTouch(SeekBar s) {
-                prefs.edit().putFloat("scale", scale).apply();
+                remember();
             }
         });
         content.addView(res);
@@ -387,8 +437,8 @@ public class MainActivity extends SDLActivity {
         content.addView(row(tapButton("Home", KeyEvent.KEYCODE_R), holdButton("Zoom +", KeyEvent.KEYCODE_E),
                 holdButton("Zoom \u2212", KeyEvent.KEYCODE_Q), tapButton("Track", KeyEvent.KEYCODE_T)));
         content.addView(label("Scene"));
-        content.addView(row(tapButton("3D", KeyEvent.KEYCODE_F1), tapButton("2D", KeyEvent.KEYCODE_F2),
-                tapButton("Columbus", KeyEvent.KEYCODE_F3)));
+        content.addView(row(modeButton("3D", KeyEvent.KEYCODE_F1, 0), modeButton("2D", KeyEvent.KEYCODE_F2, 1),
+                modeButton("Columbus", KeyEvent.KEYCODE_F3, 2)));
         content.addView(label("Sun"));
         content.addView(row(holdButton("\u25C0 Azimuth", KeyEvent.KEYCODE_LEFT_BRACKET),
                 holdButton("Azimuth \u25B6", KeyEvent.KEYCODE_RIGHT_BRACKET),

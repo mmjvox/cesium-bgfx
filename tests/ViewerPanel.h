@@ -16,8 +16,16 @@ namespace cesium_bgfx {
 class GlobeViewer;
 }
 
+namespace cesium_bgfx {
+struct GlobeViewerConfig;
+}
+
 class ViewerPanel {
 public:
+    // Applies what the panel remembered from the last run (quality preset, scene mode, HUD) to `config`,
+    // before the viewer is created. Does nothing if there is no saved state.
+    static void applySavedSettings(cesium_bgfx::GlobeViewerConfig& config);
+
     // Returns null if the window cannot be created. `mainWindowId` is the viewer's window (keys the
     // panel sends are addressed to it). `token` and `assetId` pre-fill the fields.
     static std::unique_ptr<ViewerPanel> create(cesium_bgfx::GlobeViewer& viewer, SDL_WindowID mainWindowId,
